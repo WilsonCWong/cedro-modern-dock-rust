@@ -11,6 +11,7 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM,
 };
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
@@ -52,9 +53,9 @@ pub fn resolve(path: &str) -> Option<ResolvedShortcut> {
         Some((target_raw, arguments, dir_raw)) => {
             let target = match &msi_target {
                 Some(t) => t.clone(),
-                None => expand_environment_variables(&target_raw),
+                None => to_long_path(&expand_environment_variables(&target_raw)),
             };
-            let directory = expand_environment_variables(&dir_raw);
+            let directory = to_long_path(&expand_environment_variables(&dir_raw));
             let target_lower = target.to_ascii_lowercase();
             if target_lower.ends_with(".exe") && Path::new(&target).is_file() {
                 Some(ResolvedShortcut {
@@ -115,6 +116,28 @@ fn expand_environment_variables(value: &str) -> String {
             return value.to_string();
         }
         from_wide(&buf)
+    }
+}
+
+/// Converts an 8.3 short path (which `SLGP_RAWPATH` can return on systems
+/// with short names enabled, e.g. Windows CI runners) to its long form.
+/// Unknown or missing paths are returned unchanged.
+fn to_long_path(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let w = wide(value);
+    unsafe {
+        let needed = GetLongPathNameW(PCWSTR(w.as_ptr()), None);
+        if needed == 0 {
+            return value.to_string();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = GetLongPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf));
+        if written == 0 {
+            return value.to_string();
+        }
+        from_wide(&buf[..written as usize])
     }
 }
 

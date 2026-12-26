@@ -137,7 +137,9 @@ The binary `CedroModernDock.exe` runs in two modes:
     `cedro`. Import, create and delete make the affected theme active.
 13. **Launching.** Clicking a pinned program launches its exe; `.lnk` shortcuts keep
     launch target, raw argument string and working directory, with Windows Installer
-    resolution for advertised shortcuts and Squirrel `Update.exe` handling. Failures
+    resolution for advertised shortcuts and Squirrel `Update.exe` handling. Resolved
+    target and working directory expand environment variables and normalize 8.3 short
+    paths to long paths (`GetLongPathNameW`). Failures
     show a localized warning (`dialog.programNotFound.*`) and never crash the dock.
     UAC-required programs are retried via the `runas` verb. Folders open in Explorer,
     "open location" reveals the item in Explorer, Windows modules launch via
