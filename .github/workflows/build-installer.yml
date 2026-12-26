@@ -1,0 +1,61 @@
+name: Build installer
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Installer version (e.g. 1.2.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          if (-not $version) { $version = "${{ github.ref_name }}".TrimStart("v") }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Run unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Syntax-check settings frontend
+        run: node --check ui/app.js
+
+      - name: Build installer
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          @{ version = "${{ steps.version.outputs.value }}" } | ConvertTo-Json -Compress | Set-Content -Path tauri.version.json -Encoding utf8
+          npx --yes "@tauri-apps/cli@^2" build --ci --no-sign --config tauri.version.json
+
+      - name: Upload unsigned installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-unsigned
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
