@@ -227,9 +227,11 @@ mod tests {
             return;
         }
         let resolved = resolve(link.to_str().unwrap()).expect("shortcut should resolve");
-        assert_eq!(resolved.executable_path.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        let expected_exe = to_long_path(&exe.to_string_lossy());
+        let expected_dir = to_long_path(&dir.to_string_lossy());
+        assert_eq!(resolved.executable_path.to_lowercase(), expected_exe.to_lowercase());
         assert_eq!(resolved.arguments, arguments);
-        assert_eq!(resolved.working_directory.as_deref().map(|s| s.to_lowercase()), Some(dir.to_string_lossy().to_lowercase()));
+        assert_eq!(resolved.working_directory.as_deref().map(str::to_lowercase), Some(expected_dir.to_lowercase()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

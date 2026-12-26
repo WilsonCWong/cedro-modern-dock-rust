@@ -132,6 +132,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Sets a directory's modification time explicitly so the test does not
+    /// depend on filesystem timestamp granularity or lazy directory updates.
+    fn set_dir_modified(dir: &Path, unix_secs: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x0100) // FILE_WRITE_ATTRIBUTES
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(dir)
+            .unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_secs);
+        file.set_times(std::fs::FileTimes::new().set_modified(when)).unwrap();
+    }
+
     #[test]
     fn squirrel_updater_resolves_latest_app_folder() {
         let dir = std::env::temp_dir().join(format!("CedroRustSquirrelTest_{}", std::process::id()));
@@ -144,9 +157,8 @@ mod tests {
         std::fs::write(install.join("Update.exe"), "").unwrap();
         std::fs::write(old.join("MyApp.exe"), "").unwrap();
         std::fs::write(new.join("MyApp.exe"), "").unwrap();
-        // Make sure the new folder has the newer modification time.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(new.join("marker.txt"), "").unwrap();
+        set_dir_modified(&old, 1_600_000_000);
+        set_dir_modified(&new, 1_700_000_000);
         let r = resolve(install.join("Update.exe").to_str().unwrap());
         assert_eq!(r.label, "MyApp");
         assert!(r.executable_path.ends_with(r"app-2.0.0\MyApp.exe"), "{}", r.executable_path);
