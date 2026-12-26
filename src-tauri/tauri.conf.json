@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Cedro Modern Dock",
+  "version": "1.3.0",
+  "identifier": "com.cedro.moderndock",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "publisher": "Cedro",
+    "copyright": "GPL-3.0",
+    "shortDescription": "Cedro Modern Dock",
+    "longDescription": "A modern, lightweight dock for Windows: pin programs, folders and built-in Windows modules, see running apps and live window previews, and customize everything with themes."
+  }
+}
