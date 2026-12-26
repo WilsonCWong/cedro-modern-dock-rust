@@ -52,6 +52,7 @@ pub enum MenuAction {
     CloseAllPinned(usize),
     RemovePinned(usize),
     RemoveSeparatorPinned(usize),
+    EmptyRecycleBin,
     PinRunning(usize),
     CloseAllRunning(usize),
     AddProgram,

@@ -413,6 +413,7 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
             "kind": kind,
             "icon": icon,
             "canRemove": !item.is_settings(),
+            "hidden": item.is_settings() && model.hide_settings_item,
         }));
     }
 
@@ -511,6 +512,30 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
     let tint_rgb = assets::parse_rgb(&model.tint_color_rgb);
     let language_index = SupportedLanguage::ALL.iter().position(|l| *l == model.language).unwrap_or(0);
 
+    let monitors = crate::win32::util::list_monitors();
+    let monitor_list: Vec<Value> = monitors
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.device_name,
+                "number": m.number,
+                "isPrimary": m.is_primary,
+                "width": m.monitor_area.width.round() as i64,
+                "height": m.monitor_area.height.round() as i64,
+            })
+        })
+        .collect();
+    let selected_monitor = model
+        .static_monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|want| monitors.iter().find(|m| m.device_name.eq_ignore_ascii_case(want)))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .map(|m| m.device_name.clone())
+        .unwrap_or_default();
+
     json!({
         "strings": strings,
         "languages": languages,
@@ -531,6 +556,8 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
         "leftSpacing": model.left_spacing,
         "rightSpacing": model.right_spacing,
         "bottomSpacing": model.bottom_spacing,
+        "monitors": monitor_list,
+        "staticMonitor": selected_monitor,
         "isAutoStartEnabled": winsystem::is_auto_start_enabled(),
         "showUnpinnedRunningApps": model.show_unpinned_running_apps,
         "isVerticalDock": model.vertical_dock,
@@ -538,6 +565,7 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
         "isDiscreetMode": model.discreet_mode,
         "discreetModeDelay": core.discreet_mode_delay(),
         "discreetModeOpacity": core.discreet_mode_opacity(),
+        "hideSettingsItem": model.hide_settings_item,
         "themeId": active.id(),
         "activeThemeName": active.name(),
         "themesFolder": core.themes.themes_directory().to_string_lossy(),
@@ -627,6 +655,7 @@ pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<()
             "isDiscreetMode" => core.set_discreet_mode(value.as_bool().unwrap_or(false)),
             "discreetModeDelay" => core.set_discreet_mode_delay(value.as_i64().unwrap_or(300) as i32),
             "discreetModeOpacity" => core.set_discreet_mode_opacity(value.as_i64().unwrap_or(15) as i32),
+            "hideSettingsItem" => core.set_hide_settings_item(value.as_bool().unwrap_or(false)),
             "isAutoStartEnabled" => {
                 if value.as_bool().unwrap_or(false) {
                     winsystem::enable_auto_start();
@@ -653,6 +682,14 @@ pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<()
             "leftSpacing" => core.set_left_spacing(value.as_i64().unwrap_or(20) as i32),
             "rightSpacing" => core.set_right_spacing(value.as_i64().unwrap_or(20) as i32),
             "bottomSpacing" => core.set_bottom_spacing(value.as_i64().unwrap_or(20) as i32),
+            "staticMonitor" => {
+                let name = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                core.set_static_monitor(name);
+            }
             _ => return Err(format!("unknown field '{field}'")),
         }
     }

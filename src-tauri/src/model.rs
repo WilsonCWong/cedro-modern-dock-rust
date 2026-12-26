@@ -605,6 +605,10 @@ pub struct DockModel {
     pub right_spacing: i32,
     #[serde(rename = "bottomSpacing")]
     pub bottom_spacing: i32,
+    /// Device name of the monitor used for static positioning (e.g.
+    /// `\\.\DISPLAY1`). Missing or empty means the primary monitor.
+    #[serde(rename = "staticMonitor", default, skip_serializing_if = "Option::is_none")]
+    pub static_monitor: Option<String>,
     pub language: SupportedLanguage,
     #[serde(rename = "showUnpinnedRunningApps")]
     pub show_unpinned_running_apps: bool,
@@ -620,6 +624,10 @@ pub struct DockModel {
     /// Id of the active theme (built-in or installed in the themes folder).
     #[serde(rename = "themeId")]
     pub theme_id: String,
+    /// When true, the built-in Settings dock item is kept in the config but
+    /// omitted from the dock (Settings remains reachable from the tray icon).
+    #[serde(rename = "hideSettingsItem")]
+    pub hide_settings_item: bool,
     /// Discreet mode ("autoHide" key for config compatibility).
     #[serde(rename = "autoHide")]
     pub discreet_mode: bool,
@@ -648,6 +656,7 @@ impl Default for DockModel {
             left_spacing: default_spacing_px(),
             right_spacing: default_spacing_px(),
             bottom_spacing: default_spacing_px(),
+            static_monitor: None,
             language: default_language(),
             show_unpinned_running_apps: default_true(),
             vertical_dock: false,
@@ -655,6 +664,7 @@ impl Default for DockModel {
             tint_color_rgb: default_tint_color(),
             icons_locked: true,
             theme_id: default_theme_id(),
+            hide_settings_item: false,
             discreet_mode: false,
             discreet_mode_delay: default_discreet_delay(),
             discreet_mode_opacity: default_discreet_opacity(),
@@ -735,6 +745,21 @@ mod tests {
         assert!(json.contains(r#""language":0"#));
         assert!(json.contains(r#""themeId":"cedro""#));
         assert!(json.contains(r#""autoHide":false"#));
+        assert!(json.contains(r#""hideSettingsItem":false"#));
+        assert!(!json.contains("staticMonitor"));
+    }
+
+    #[test]
+    fn static_monitor_and_hidden_settings_item_round_trip() {
+        let model: DockModel = serde_json::from_str(
+            r#"{"staticMonitor":"\\\\.\\DISPLAY2","hideSettingsItem":true}"#,
+        )
+        .unwrap();
+        assert_eq!(model.static_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+        assert!(model.hide_settings_item);
+        let json = serde_json::to_string(&model).unwrap();
+        assert!(json.contains(r#""staticMonitor":"\\\\.\\DISPLAY2""#));
+        assert!(json.contains(r#""hideSettingsItem":true"#));
     }
 
     #[test]

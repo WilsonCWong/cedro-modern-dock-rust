@@ -23,12 +23,15 @@ Settings process.
 - **Dock bar**: horizontal or vertical, translucent rounded panel with configurable
   color, transparency, rounding and padding; hover zoom (1.3× default, theme
   overridable), running indicators, separators, drag-reorder (icons unlocked) and
-  free dragging in dynamic positioning mode.
+  free dragging in dynamic positioning mode; static mode can target any selected
+  monitor.
 - **Items**: programs, folders, `.lnk` shortcuts (launch target, arguments and
   working directory preserved, including Squirrel/Windows Installer shortcuts),
-  built-in Windows modules (Start Menu, My Computer, Recycle Bin, Control Panel,
-  Windows Settings), separators, and the Settings item. Missing executables show a
-  localized warning; UAC elevation is handled with the `runas` verb.
+  built-in Windows modules (Start Menu, My Computer, Recycle Bin with an "Empty
+  Recycle Bin" context-menu action, Control Panel, Windows Settings), separators,
+  and the Settings item (which can be hidden in favor of the tray icon). Missing
+  executables show a localized warning; UAC elevation is handled with the `runas`
+  verb.
 - **Running apps**: running-but-unpinned apps appear after an automatic separator,
   grouped by executable, with UWP/AppX frame resolution, icon extraction and
   caching, and filtering of the dock's own windows.
@@ -138,7 +141,7 @@ cargo build --release
 ```
 
 - Debug build: `cargo build` → `target\debug\CedroModernDock.exe`.
-- Unit tests: `cargo test --lib` (104 tests: model/config, localization, themes,
+- Unit tests: `cargo test --lib` (107 tests: model/config, localization, themes,
   layout, rendering, text, positioning, etc.).
 - Diagnostics (opt-in environment variables):
   - `CEDRO_DEBUG=1` writes `%TEMP%\cedro_dock_debug.log`.

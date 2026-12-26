@@ -51,13 +51,19 @@ The binary `CedroModernDock.exe` runs in two modes:
    guards the dock process; a second dock launch shows a localized warning
    (`dialog.singleInstance.message`) and exits. The `--settings` helper process does
    not take the mutex.
-3. **Dock items.** Five kinds: settings item (cannot be removed), Windows module
+3. **Dock items.** Five kinds: settings item (cannot be removed, but can be hidden
+   from the dock via `hideSettingsItem` while remaining in config so it can be
+   toggled back in place), Windows module
    (`start`, `mypc`, `trash`, `ctrlpnl`, `pconfig`), program (`.exe`), folder, and
    separator. Items can be added (program/folder pickers, drag-and-drop, add-module
    modal, separator buttons, context menu), renamed, retargeted, reordered and removed
    from both the Settings list (buttons and pointer drag-reorder with a 2 px insertion
    indicator) and the dock (context menu when icons are unlocked, drag-reorder, drop
-   insertion). Drop insertion places a file at the drop position.
+   insertion). Drop insertion places a file at the drop position. A hidden Settings
+   item is left out of the dock's pinned slots/layout while keeping model indices
+   intact; dock drop/separator insertion and drag-reorder map visual positions to
+   model gaps. When no visible pinned items remain and no running apps are shown,
+   the dock window is hidden while the process and tray stay active.
 4. **Dock window.** The bar is a layered `WS_CHILD` window of the desktop's
    `SHELLDLL_DefView` (fallbacks: the WorkerW hosting it, then Progman), so it stays
    above the wallpaper, below normal windows, survives Win+D, and never appears in the
@@ -85,19 +91,24 @@ The binary `CedroModernDock.exe` runs in two modes:
    close all windows, remove from dock, pin running app to dock, add program/folder,
    theme submenu with 11+ themes and a checkmark on the active one, lock/unlock icons,
    settings), danger styling for remove/close-all, separators, glyph icons and chevron.
-   Only one menu (plus submenu) is open at a time; clicks inside a submenu keep the
-   parent open; outside clicks dismiss without being consumed. The dock background
-   menu adds the quit action.
+   The Recycle Bin Windows module (`trash`) adds a danger "Empty Recycle Bin" action
+   that calls `SHEmptyRecycleBinW` with the standard shell confirmation/progress UI on
+   a background thread. Only one menu (plus submenu) is open at a time; clicks inside
+   a submenu keep the parent open; outside clicks dismiss without being consumed. The
+   dock background menu adds the quit action.
 8. **Hover / press feedback.** Icon content scales while the hit area stays fixed:
    300 ms local transition, CubicOut easing; leaving reverses without replay. Zoom is
    1.3× by default (themes can override within 1.0–1.8×). The window reserves headroom
    so zoomed icons and theme shadows are never clipped; anchors, persisted positions
    and drag coordinates refer to the visible bar rectangle, not the larger window.
-9. **Positioning.** Static (vertical/horizontal anchors + per-edge spacings 0–100 px)
-   or dynamic (drag the bar background; position persisted as `dockPositionX/Y` on
-   release, with DPI-change check). Switching static → dynamic seeds the dynamic
-   position with the bar's current screen position. Static positions use the primary
-   monitor work area.
+9. **Positioning.** Static (vertical/horizontal anchors + per-edge spacings 0–100 px,
+   plus a selected monitor persisted as the `staticMonitor` device name with primary
+   fallback) or dynamic (drag the bar background; position persisted as
+   `dockPositionX/Y` on release, with DPI-change check). Switching static → dynamic
+   seeds the dynamic position with the bar's current screen position. Static
+   positioning resolves anchors against the selected monitor's work area (or the
+   primary monitor when missing/unknown) and lays out with that monitor's effective
+   DPI.
 10. **Discreet mode.** Disabled by default. When enabled, a 50 ms timer checks the
     native cursor against the dock window rect with a 24 px approach margin;
     after `discreetModeDelay` (0–1000 ms, default 300) of idle time the whole bar fades
@@ -138,7 +149,10 @@ The binary `CedroModernDock.exe` runs in two modes:
     `%APPDATA%\CedroModernDock\iconsCache` named `program_<sha256>.png` (exe) or
     `folder_v3_<sha256>.png` (folder), identical to the original app's cache naming.
 15. **Settings window.** Single window; six pages (Dock items, Icons Customization,
-    Dock Customization, Themes, Dock Positioning, General). Every change persists
+    Dock Customization, Themes, Dock Positioning, General). Dock Positioning offers a
+    monitor selector in static mode (enumerated displays with number, primary flag and
+    resolution), and General has a toggle to hide the Cedro Settings dock item (Dock
+    items still lists it with a "Hidden on dock" detail). Every change persists
     immediately, posts `WM_APP_REFRESH` to the dock and refreshes the UI from the
     returned snapshot. The sidebar language selector and the General-language selector
     stay in sync; changing language updates the settings window title, dock menus,
@@ -209,7 +223,8 @@ The binary `CedroModernDock.exe` runs in two modes:
   management (`open_settings`, `is_open`, `close_settings_process`,
   `find_settings_window`), `WM_SETTINGS_NAVIGATE` / `WM_SETTINGS_RELOAD` subclass,
   dark title bar helper, `create_settings_window`, snapshot builder (`build_state`:
-  strings, theme cards, item icon data URLs, color CSS, spacing presets, …), and 19
+  strings, theme cards, item icon data URLs, color CSS, spacing presets, monitor list
+  and selected static monitor, `hideSettingsItem`, …), and 19
   Tauri commands (`settings_get_state`, `settings_wake`, `settings_update`,
   `settings_add_program`, `settings_add_folder`, `settings_add_module`,
   `settings_add_separator`, `settings_remove_item`, `settings_move_item_up/down`,
@@ -218,9 +233,12 @@ The binary `CedroModernDock.exe` runs in two modes:
   `settings_open_themes_folder`, `settings_export_theme`, `settings_delete_theme`).
 - `win32/` — `layered.rs` (window class registration, popup/child window creation,
   `LayeredCanvas` with DIB section + `UpdateLayeredWindow`), `util.rs` (`wide`,
-  parent-client-origin compensation), `window_query.rs` (taskbar/open window
+  parent-client-origin compensation, monitor enumeration `list_monitors` /
+  `monitor_work_area_for_device` / `monitor_dpi_for_device` with effective DPI),
+  `window_query.rs` (taskbar/open window
   enumeration, UWP frame resolution, activate, close), `icons.rs` (extraction/cache),
-  `launcher.rs`, `shortcut.rs` (`.lnk` via `IShellLinkW`/`IPersistFile` + Windows
+  `launcher.rs` (including `empty_recycle_bin` via `SHEmptyRecycleBinW`),
+  `shortcut.rs` (`.lnk` via `IShellLinkW`/`IPersistFile` + Windows
   Installer), `system.rs` (auto-start registry, single-instance mutex), `mouse_hook.rs`
   (menu-scoped low-level mouse hook).
 - `ui/` — Settings frontend: `index.html`, `styles.css`, `app.js` (state `S`,
@@ -307,7 +325,11 @@ The binary `CedroModernDock.exe` runs in two modes:
   recomputed when the dock moves.
 - **Coordinates are physical pixels.** Everything in the renderer, layout and canvas
   is in physical pixels at the monitor DPI (`dpi_scale(hwnd)`); only theme values are
-  DIPs scaled at layout time. The window is re-laid out on `WM_DPICHANGED`.
+  DIPs scaled at layout time. The window is re-laid out on `WM_DPICHANGED`. For
+  static positioning on a selected monitor, the refresh path derives the scale with
+  `GetDpiForMonitor` for that monitor instead of relying on `WM_DPICHANGED`, because
+  the dock is a child desktop window. The settings process also opts into
+  PerMonitorV2 so monitor enumeration is in physical pixels.
 - **`UpdateLayeredWindow` on the dock's UI thread only**, with a `BLENDFUNCTION`
   (source-over) and the DIB kept in the `LayeredCanvas`. When the window is hidden or
   its size changes, re-ensure the DIB size; always pass the parent-relative position.

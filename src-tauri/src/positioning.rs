@@ -100,4 +100,20 @@ mod tests {
         let m = DockModel::default();
         assert_eq!(resolve_position(&m, None, 100.0, 50.0), (0.0, 0.0));
     }
+
+    #[test]
+    fn static_anchors_inside_secondary_monitor_bounds() {
+        let mut m = DockModel::default();
+        m.horizontal_anchor = HorizontalAnchor::Left;
+        m.vertical_anchor = VerticalAnchor::Top;
+        m.left_spacing = 10;
+        m.top_spacing = 20;
+        let secondary = ScreenBounds { min_x: -1920.0, min_y: 0.0, width: 1920.0, height: 1040.0 };
+        assert_eq!(resolve_position(&m, Some(secondary), 400.0, 80.0), (-1910.0, 20.0));
+        m.horizontal_anchor = HorizontalAnchor::Right;
+        m.vertical_anchor = VerticalAnchor::Down;
+        m.right_spacing = 10;
+        m.bottom_spacing = 20;
+        assert_eq!(resolve_position(&m, Some(secondary), 400.0, 80.0), (-410.0, 940.0));
+    }
 }

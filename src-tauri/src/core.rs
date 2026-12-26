@@ -138,6 +138,10 @@ impl AppCore {
         self.model.discreet_mode = value;
         self.save();
     }
+    pub fn set_hide_settings_item(&mut self, value: bool) {
+        self.model.hide_settings_item = value;
+        self.save();
+    }
     pub fn discreet_mode_delay(&self) -> i32 {
         self.model.discreet_mode_delay.clamp(0, 1000)
     }
@@ -188,6 +192,14 @@ impl AppCore {
     pub fn set_dock_position(&mut self, x: f64, y: f64) {
         self.model.dock_position_x = x.round();
         self.model.dock_position_y = y.round();
+        self.save();
+    }
+    /// Selects the monitor (device name) used by static positioning; `None`
+    /// falls back to the primary monitor.
+    pub fn set_static_monitor(&mut self, device_name: Option<String>) {
+        self.model.static_monitor = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.save();
     }
 
@@ -429,6 +441,25 @@ mod tests {
         assert_eq!(outcome, ThemeDeleteOutcome::Deleted { reset_to_default: true });
         assert_eq!(core.model.theme_id, "cedro");
         assert_eq!(core.delete_theme("cedro").unwrap(), ThemeDeleteOutcome::Unavailable);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn static_monitor_and_hidden_settings_item_persist() {
+        let (mut core, dir) = temp_core("monitor");
+        core.set_static_monitor(Some(r"  \\.\DISPLAY2  ".into()));
+        assert_eq!(core.model.static_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+        core.set_hide_settings_item(true);
+        assert!(core.model.hide_settings_item);
+        let reloaded = AppCore::with_paths(dir.join("config.json"), dir.join("Themes"), dir.join("iconsCache"));
+        assert_eq!(reloaded.model.static_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+        assert!(reloaded.model.hide_settings_item);
+        core.set_static_monitor(Some("   ".into()));
+        assert_eq!(core.model.static_monitor, None);
+        core.set_hide_settings_item(false);
+        let reloaded = AppCore::with_paths(dir.join("config.json"), dir.join("Themes"), dir.join("iconsCache"));
+        assert_eq!(reloaded.model.static_monitor, None);
+        assert!(!reloaded.model.hide_settings_item);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

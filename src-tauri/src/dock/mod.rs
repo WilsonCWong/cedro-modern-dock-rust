@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, KillTimer,
     LoadCursorW, PostMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
     CREATESTRUCTW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CONTEXTMENU,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CONTEXTMENU,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
     WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, SIZE_MINIMIZED, SC_MINIMIZE,
@@ -416,13 +416,28 @@ impl DockUi {
             // Keep the tray menu labels in sync with the UI language.
             crate::refresh_tray_menu(&self.app);
         }
-        self.scale = dpi_scale(self.hwnd);
+        // In static mode the dock may target another monitor: use that
+        // monitor's DPI so the layout matches before the window moves there
+        // (a child desktop window does not reliably receive WM_DPICHANGED).
+        self.scale = if self.snapshot.model.positioning_mode == PositioningMode::Static {
+            monitor_dpi_for_device(self.snapshot.model.static_monitor.as_deref())
+                .map(|dpi| dpi as f64 / 96.0)
+                .unwrap_or_else(|| dpi_scale(self.hwnd))
+        } else {
+            dpi_scale(self.hwnd)
+        };
         let _ = old_scale;
         let snapshot = self.snapshot.clone();
 
         // Rebuild pinned slots, preserving live running/scale state by identity.
+        // A hidden Settings item stays in the model (so it can be toggled back
+        // in place) but is omitted from the visible dock.
         let old_pinned = std::mem::take(&mut self.pinned);
+        let hide_settings = snapshot.model.hide_settings_item;
         for (i, item) in snapshot.model.items.iter().enumerate() {
+            if hide_settings && item.is_settings() {
+                continue;
+            }
             let label = snapshot.loc.dock_item_label(item);
             let mut slot = PinnedSlot {
                 model_index: i,
@@ -517,6 +532,15 @@ impl DockUi {
         self.bar_pos_px()
     }
 
+    /// Maps a visual pinned insertion index (0..=visible count) to the
+    /// underlying model index, accounting for hidden items.
+    fn model_insert_index(&self, visual_index: usize) -> usize {
+        match self.pinned.get(visual_index) {
+            Some(p) => p.model_index,
+            None => self.snapshot.model.items.len(),
+        }
+    }
+
     fn relayout(&mut self, initial: bool, old_bar_pos: (f64, f64)) {
         let pinned_items: Vec<DockItem> = self.pinned.iter().map(|p| p.item.clone()).collect();
         let layout = compute_layout(&self.snapshot, &pinned_items, self.running.len(), self.scale);
@@ -545,7 +569,7 @@ impl DockUi {
         let model = &self.snapshot.model;
         let bar_w = self.layout.bar_w * s;
         let bar_h = self.layout.bar_h * s;
-        let work = primary_work_area();
+        let work = monitor_work_area_for_device(model.static_monitor.as_deref());
         let (bx, by) = if model.positioning_mode == PositioningMode::Dynamic {
             if initial {
                 resolve_position(model, None, bar_w, bar_h)
@@ -794,18 +818,29 @@ impl DockUi {
         }
         self.scene_pixmap = Some(scene_pix);
         self.frame_pixmap = Some(frame_pix);
-        // Use the live window position (the OS move loop can change it).
-        if let Some(r) = window_rect(self.hwnd) {
-            self.win_x = r.left;
-            self.win_y = r.top;
-        }
-        self.canvas.present(self.hwnd, self.win_x, self.win_y);
-        if std::env::var_os("CEDRO_DEBUG").is_some() {
-            debug_log(&format!("  after present({}, {}): rect={:?} origin={:?}", self.win_x, self.win_y, window_rect(self.hwnd), parent_client_origin(self.hwnd)));
-        }
-        unsafe {
-            if !IsWindowVisible(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let has_content = !self.pinned.is_empty() || !self.running.is_empty();
+        if has_content {
+            // Use the live window position (the OS move loop can change it).
+            if let Some(r) = window_rect(self.hwnd) {
+                self.win_x = r.left;
+                self.win_y = r.top;
+            }
+            self.canvas.present(self.hwnd, self.win_x, self.win_y);
+            if std::env::var_os("CEDRO_DEBUG").is_some() {
+                debug_log(&format!("  after present({}, {}): rect={:?} origin={:?}", self.win_x, self.win_y, window_rect(self.hwnd), parent_client_origin(self.hwnd)));
+            }
+            unsafe {
+                if !IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        } else {
+            // No visible items and no running apps (e.g. the Settings item is
+            // hidden and the dock has no other items): keep the window hidden.
+            unsafe {
+                if IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
             }
         }
         let _ = s;
@@ -1291,7 +1326,7 @@ impl DockUi {
         let is_separator_ctx = slot_context.map(|s| matches!(s, Slot::Pinned(i) if self.pinned.get(i).map(|p| p.item.is_separator()).unwrap_or(false))).unwrap_or(false);
         let insert_index = self
             .cursor_bar_local()
-            .map(|pos| insertion_index(&self.layout, pos, None))
+            .map(|pos| self.model_insert_index(insertion_index(&self.layout, pos, None)))
             .unwrap_or(usize::MAX);
 
         let entries = self.build_context_menu(slot_context, is_separator_ctx, insert_index);
@@ -1355,6 +1390,15 @@ impl DockUi {
                             _ => None,
                         };
                         entries.push(MenuEntry::header(p.label.clone(), subtitle, p.icon.clone()));
+                        let is_trash = matches!(&p.item, DockItem::WindowsModule(m) if m.module == "trash");
+                        if is_trash {
+                            entries.push(MenuEntry::danger(
+                                t("contextMenu.emptyRecycleBin", "Empty Recycle Bin"),
+                                Some(glyphs::EMPTY_TRASH),
+                                MenuAction::EmptyRecycleBin,
+                            ));
+                            entries.push(MenuEntry::separator());
+                        }
                         let is_program = matches!(p.item, DockItem::Program(_));
                         if is_program && p.running {
                             entries.push(MenuEntry::item(
@@ -1674,6 +1718,13 @@ impl DockUi {
                     });
                 }
             }
+            MenuAction::EmptyRecycleBin => {
+                std::thread::spawn(|| {
+                    if let Err(e) = launcher::empty_recycle_bin() {
+                        debug_log(&format!("empty_recycle_bin failed: {e}"));
+                    }
+                });
+            }
             MenuAction::PinRunning(i) => {
                 if let Some(app) = self.running.get(i).cloned() {
                     self.mutate_core(|core| {
@@ -1870,7 +1921,7 @@ impl DockUi {
                 return;
             }
             let pos = self.cursor_bar_local().unwrap_or((0.0, 0.0));
-            let index = insertion_index(&self.layout, pos, None);
+            let index = self.model_insert_index(insertion_index(&self.layout, pos, None));
             self.add_dropped_paths(&paths, index);
         }
     }
@@ -2470,9 +2521,22 @@ impl DockUi {
             self.drag = DragState::default();
             self.pressed = None;
             if final_visual != original {
-                // Gap semantics: when moving down, the gap index is one past the final slot.
-                let gap = if final_visual > original { final_visual + 1 } else { final_visual };
-                self.mutate_core(|core| core.move_item_gap(original, gap));
+                // Translate the visual drop position into the model gap,
+                // accounting for hidden items (e.g. the hidden Settings item).
+                let from_model = model_index;
+                let model_len = self.snapshot.model.items.len();
+                let insert_after_removal = if let Some(next) = self.pinned.get(final_visual + 1) {
+                    let next_model = next.model_index;
+                    next_model - usize::from(next_model > from_model)
+                } else {
+                    model_len.saturating_sub(1)
+                };
+                let gap = if insert_after_removal >= from_model {
+                    insert_after_removal + 1
+                } else {
+                    insert_after_removal
+                };
+                self.mutate_core(|core| core.move_item_gap(from_model, gap));
             } else {
                 self.update_item_targets();
                 self.render_now();

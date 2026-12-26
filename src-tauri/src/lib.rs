@@ -194,6 +194,13 @@ pub fn run() {
 /// window closes, so WebView2 memory is fully reclaimed afterwards.
 pub fn run_settings(page: Option<usize>, dock_hwnd: isize) {
     install_crash_logger();
+    // Match the dock's DPI awareness so monitor enumeration and geometry are
+    // in physical pixels like the dock window.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             settings::settings_get_state,

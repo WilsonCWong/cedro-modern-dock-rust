@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 /// Direct port of the Java LaunchCommand record.
@@ -291,6 +291,18 @@ pub fn launch_windows_module(module: &str, _label: &str) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// Opens the native shell confirmation and progress UI to empty the Recycle Bin.
+/// Passing no flags keeps the standard Windows confirmation, progress and sound.
+pub fn empty_recycle_bin() -> Result<(), String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let result = unsafe { SHEmptyRecycleBinW(None, PCWSTR(std::ptr::null()), 0) }.map_err(|e| e.to_string());
+    if com_initialized {
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
 /// Sends the left-Windows key using several strategies so the Start menu

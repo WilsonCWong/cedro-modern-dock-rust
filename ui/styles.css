@@ -187,6 +187,8 @@ button { font-family: inherit; }
 .item-row .label { font-size: 13px; font-weight: 500; color: var(--text); }
 .item-row .detail { font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .item-row.dragging { opacity: 0.45; }
+.item-row.hidden-on-dock img { opacity: 0.45; }
+.item-row.hidden-on-dock .label { color: var(--text-2); }
 .drop-indicator { position: absolute; left: 6px; right: 6px; height: 2px; background: var(--accent); border-radius: 1px; pointer-events: none; display: none; z-index: 5; }
 .items-footer { border-top: 1px solid var(--border-card); margin-top: 6px; padding: 10px 8px 4px; display: flex; align-items: center; gap: 12px; }
 .items-footer .helper { flex: 1; }

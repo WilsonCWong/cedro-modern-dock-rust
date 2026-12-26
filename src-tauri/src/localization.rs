@@ -238,6 +238,20 @@ mod tests {
             assert_ne!(window_title, "settings.window.title");
             assert_ne!(module_title, "windowsModule.modal.title");
             assert_ne!(start, "windowsModule.startMenu");
+            for key in [
+                "contextMenu.emptyRecycleBin",
+                "settings.positioning.monitor.title",
+                "settings.positioning.monitor.helper",
+                "settings.positioning.monitor.display",
+                "settings.positioning.monitor.primary",
+                "settings.general.hideSettingsItem",
+                "settings.general.hideSettingsItem.helper",
+                "settings.items.hiddenOnDock",
+            ] {
+                let text = map.get(key).cloned().unwrap_or_default();
+                assert!(!text.trim().is_empty(), "{key} for {lang:?}");
+                assert_ne!(text, key, "{key} for {lang:?}");
+            }
         }
     }
 

@@ -1,12 +1,16 @@
 //! Small Win32 utility helpers shared across the native UI layer.
 
 use crate::positioning::ScreenBounds;
+use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, HMONITOR};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, IsWindowVisible, SystemParametersInfoW, SPI_GETWORKAREA,
+    GetCursorPos, GetWindowRect, IsWindowVisible, SystemParametersInfoW, MONITORINFOF_PRIMARY, SPI_GETWORKAREA,
 };
 
 /// NUL-terminated UTF-16 buffer.
@@ -119,6 +123,112 @@ fn monitor_info(hmon: HMONITOR) -> Option<MONITORINFO> {
     } else {
         None
     }
+}
+
+/// One physical display with its bounds in physical pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    /// Stable device name such as `\\.\DISPLAY1`.
+    pub device_name: String,
+    /// Display number parsed from the device name (fallback: enumeration order).
+    pub number: u32,
+    pub is_primary: bool,
+    pub monitor_area: ScreenBounds,
+    pub work_area: ScreenBounds,
+    /// Effective DPI of the monitor (96 when unknown).
+    pub dpi: u32,
+}
+
+fn display_number_from_device(device_name: &str) -> u32 {
+    device_name
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+unsafe extern "system" fn enum_monitor_proc(hmonitor: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> BOOL {
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorInfo>) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmonitor, &mut info.monitorInfo) }.as_bool() {
+        let device_name = from_wide(&info.szDevice);
+        let r = info.monitorInfo.rcMonitor;
+        let w = info.monitorInfo.rcWork;
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        out.push(MonitorInfo {
+            number: display_number_from_device(&device_name),
+            is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            dpi: if dpi_x == 0 { 96 } else { dpi_x },
+            monitor_area: ScreenBounds {
+                min_x: r.left as f64,
+                min_y: r.top as f64,
+                width: (r.right - r.left) as f64,
+                height: (r.bottom - r.top) as f64,
+            },
+            work_area: ScreenBounds {
+                min_x: w.left as f64,
+                min_y: w.top as f64,
+                width: (w.right - w.left) as f64,
+                height: (w.bottom - w.top) as f64,
+            },
+            device_name,
+        });
+    }
+    BOOL(1)
+}
+
+/// Enumerates all displays ordered by their Windows display number.
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        );
+    }
+    let mut used: Vec<u32> = monitors.iter().map(|m| m.number).filter(|n| *n > 0).collect();
+    let mut next = 1u32;
+    for m in monitors.iter_mut() {
+        if m.number == 0 {
+            while used.contains(&next) {
+                next += 1;
+            }
+            m.number = next;
+            used.push(next);
+        }
+    }
+    monitors.sort_by(|a, b| a.number.cmp(&b.number).then_with(|| a.device_name.cmp(&b.device_name)));
+    monitors
+}
+
+fn pick_monitor<'a>(monitors: &'a [MonitorInfo], device_name: Option<&str>) -> Option<&'a MonitorInfo> {
+    if let Some(want) = device_name.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(m) = monitors.iter().find(|m| m.device_name.eq_ignore_ascii_case(want))
+    {
+        return Some(m);
+    }
+    monitors.iter().find(|m| m.is_primary).or_else(|| monitors.first())
+}
+
+/// Work area of the selected monitor in physical pixels. An unknown or
+/// missing device name falls back to the primary monitor.
+pub fn monitor_work_area_for_device(device_name: Option<&str>) -> Option<ScreenBounds> {
+    let monitors = list_monitors();
+    pick_monitor(&monitors, device_name)
+        .map(|m| m.work_area)
+        .or_else(primary_work_area)
+}
+
+/// Effective DPI of the selected monitor, or of the primary monitor when the
+/// device name is missing/unknown.
+pub fn monitor_dpi_for_device(device_name: Option<&str>) -> Option<u32> {
+    let monitors = list_monitors();
+    pick_monitor(&monitors, device_name).map(|m| m.dpi)
 }
 
 /// Work area of the monitor containing the given physical screen point.

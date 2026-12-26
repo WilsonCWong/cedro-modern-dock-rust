@@ -142,7 +142,7 @@ pub fn render_dock(dst: &mut Pixmap, scene: &DockScene, icons: &mut IconCache, s
     let bar_h = (layout.win_h_px as f32 - 2.0 * ho).max(1.0);
     let surface = &snapshot.surface;
     let radius = surface.corner_radius as f32 * s;
-    let pinned_len = snapshot.model.items.len();
+    let pinned_len = scene.pinned_icons.len();
 
     // 1. Drop shadow.
     if let Some(shadow) = &surface.shadow {

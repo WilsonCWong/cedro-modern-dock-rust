@@ -146,12 +146,16 @@
 
   // ------------------------------- Page 0: Dock items -------------------------------
   function pageItems() {
-    const rows = S.items.map((it, i) => `
-      <div class="item-row ${i === selectedIndex ? "selected" : ""}" data-row="${i}">
+    const rows = S.items.map((it, i) => {
+      const hiddenOnDock = it.kind === "settings" && !!S.hideSettingsItem;
+      const detail = [it.detail, hiddenOnDock ? t("settings.items.hiddenOnDock", "Hidden on dock") : ""].filter(Boolean).join(" · ");
+      return `
+      <div class="item-row ${i === selectedIndex ? "selected" : ""}${hiddenOnDock ? " hidden-on-dock" : ""}" data-row="${i}">
         <span class="handle"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5.5 4 h.01 M10.5 4 h.01 M5.5 8 h.01 M10.5 8 h.01 M5.5 12 h.01 M10.5 12 h.01"/></svg></span>
         <img src="${it.icon || "icons/folder.png"}" alt="" draggable="false" />
-        <div class="col"><div class="label">${esc(it.label)}</div>${it.detail ? `<div class="detail">${esc(it.detail)}</div>` : ""}</div>
-      </div>`).join("");
+        <div class="col"><div class="label">${esc(it.label)}</div>${detail ? `<div class="detail">${esc(detail)}</div>` : ""}</div>
+      </div>`;
+    }).join("");
     const canUp = selectedIndex > 0;
     const canDown = selectedIndex >= 0 && selectedIndex < S.items.length - 1;
     const canRemove = selectedIndex >= 0 && !!S.items[selectedIndex] && S.items[selectedIndex].canRemove;
@@ -312,7 +316,21 @@
     const opt = (value, label, current) => `<option value="${value}" ${value === current ? "selected" : ""}>${esc(label)}</option>`;
     const vLabels = [t("settings.positioning.choice.top", "Top"), t("settings.positioning.choice.middle", "Middle"), t("settings.positioning.choice.down", "Down")];
     const hLabels = [t("settings.positioning.choice.left", "Left"), t("settings.positioning.choice.middle", "Middle"), t("settings.positioning.choice.right", "Right")];
+    const monitors = S.monitors || [];
+    const monitorOptions = monitors.map((m) => {
+      const label = fmt(t("settings.positioning.monitor.display", "Display {0}"), [m.number]);
+      const meta = [m.isPrimary ? t("settings.positioning.monitor.primary", "Primary") : null, `${m.width} × ${m.height}`].filter(Boolean).join(" · ");
+      return `<option value="${esc(m.id)}" ${m.id === S.staticMonitor ? "selected" : ""}>${esc(`${label} (${meta})`)}</option>`;
+    }).join("");
+    const monitorCard = monitors.length === 0 ? "" : `
+      <div class="card">
+        <div class="row">
+          <div class="col"><div class="card-title">${esc(t("settings.positioning.monitor.title", "Monitor"))}</div><div class="helper">${esc(t("settings.positioning.monitor.helper", "Choose which display the dock is placed on in static positioning."))}</div></div>
+          <select id="sel-staticMonitor" style="min-width:230px;">${monitorOptions}</select>
+        </div>
+      </div>`;
     const staticCards = S.isStaticMode ? `
+      ${monitorCard}
       <div class="card">
         <div class="card-title">${esc(t("settings.positioning.alignment.title", "Alignment"))}</div>
         <div class="align-grid">
@@ -391,6 +409,8 @@
         <div class="divider"></div>
         ${toggleRow("iconsLocked", t("settings.general.lockIcons", "Lock dock icons"), t("settings.general.lockIcons.helper", "When unlocked, drag icons directly on the dock to reorder them."))}
         <div class="divider"></div>
+        ${toggleRow("hideSettingsItem", t("settings.general.hideSettingsItem", "Hide the Cedro settings item"), t("settings.general.hideSettingsItem.helper", "Access Settings from the system tray icon instead."))}
+        <div class="divider"></div>
         ${toggleRow("isDiscreetMode", t("settings.general.discreetMode", "Discreet mode"), t("settings.general.discreetMode.helper", "Dim and slightly shrink the dock when it is not in use."))}
         ${discreet}
       </div>
@@ -456,12 +476,15 @@
     bindToggle("showUnpinnedRunningApps", "showUnpinnedRunningApps", false);
     bindToggle("isVerticalDock", "isVerticalDock", false);
     bindToggle("iconsLocked", "iconsLocked", false);
+    bindToggle("hideSettingsItem", "hideSettingsItem", false);
     bindToggle("isDiscreetMode", "isDiscreetMode", true);
 
     const vl = $("sel-verticalAnchor");
     if (vl) vl.addEventListener("change", () => update("verticalAnchor", Number(vl.value)));
     const hl = $("sel-horizontalAnchor");
     if (hl) hl.addEventListener("change", () => update("horizontalAnchor", Number(hl.value)));
+    const sm = $("sel-staticMonitor");
+    if (sm) sm.addEventListener("change", () => update("staticMonitor", sm.value));
 
     document.querySelectorAll('input[name="posmode"]').forEach((el) => {
       el.addEventListener("change", () => {
