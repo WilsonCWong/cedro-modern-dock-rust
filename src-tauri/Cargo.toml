@@ -1,6 +1,6 @@
 [package]
 name = "cedro-modern-dock"
-version = "1.4.0"
+version = "1.4.1"
 description = "Cedro Modern Dock - a lightweight modern Windows dock"
 authors = ["Cedro Software"]
 license = "GPL-3.0-only"
