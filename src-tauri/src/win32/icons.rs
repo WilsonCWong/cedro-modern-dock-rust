@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_SYSICONINDEX, SHIL_JUMBO};
@@ -53,12 +53,8 @@ fn save_png(path: &Path, image: &image::RgbaImage) -> bool {
     ok && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
-/// Extracts the 256 px icon resource of an executable into the cache.
-pub fn extract_and_cache_icon(exe_path: &str) -> Option<PathBuf> {
-    let cached = cached_program_icon_path(exe_path);
-    if cached.is_file() {
-        return Some(cached);
-    }
+/// Extracts the 256 px icon resource of an executable as an RGBA image.
+fn extract_icon_image(exe_path: &str) -> Option<image::RgbaImage> {
     let w = wide(exe_path);
     if w.len() > 260 {
         return None;
@@ -67,6 +63,7 @@ pub fn extract_and_cache_icon(exe_path: &str) -> Option<PathBuf> {
     file_buf[..w.len()].copy_from_slice(&w);
     let mut icons = [HICON::default(); 1];
     let mut ids = [0u32; 1];
+    // windows-rs derives `nIcons` from the length of the output slice.
     let extracted = unsafe { PrivateExtractIconsW(&file_buf, 0, ICON_SIZE, ICON_SIZE, Some(&mut icons), Some(ids.as_mut_ptr()), 0) };
     if extracted == 0 || icons[0].0.is_null() {
         return None;
@@ -75,7 +72,16 @@ pub fn extract_and_cache_icon(exe_path: &str) -> Option<PathBuf> {
     unsafe {
         let _ = DestroyIcon(icons[0]);
     }
-    let image = image?;
+    image
+}
+
+/// Extracts the 256 px icon resource of an executable into the cache.
+pub fn extract_and_cache_icon(exe_path: &str) -> Option<PathBuf> {
+    let cached = cached_program_icon_path(exe_path);
+    if cached.is_file() {
+        return Some(cached);
+    }
+    let image = extract_icon_image(exe_path)?;
     if save_png(&cached, &image) { Some(cached) } else { None }
 }
 
@@ -227,9 +233,12 @@ pub fn hicon_to_rgba(hicon: HICON) -> Option<image::RgbaImage> {
     unsafe { GetIconInfo(hicon, &mut info).ok()? };
     let color = info.hbmColor;
     let mask = info.hbmMask;
+    // `GetDIBits` requires a real device context: a NULL HDC returns 0 lines,
+    // which silently broke extraction for most modern 256 px icons.
+    let hdc = unsafe { GetDC(None) };
 
     let result = (|| -> Option<image::RgbaImage> {
-        if color.0.is_null() {
+        if hdc.0.is_null() || color.0.is_null() {
             return None;
         }
         let mut bmp = BITMAP::default();
@@ -251,7 +260,7 @@ pub fn hicon_to_rgba(hicon: HICON) -> Option<image::RgbaImage> {
         let mut pixels = vec![0u8; (w * h * 4) as usize];
         let lines = unsafe {
             GetDIBits(
-                HDC(std::ptr::null_mut()),
+                hdc,
                 color,
                 0,
                 h as u32,
@@ -294,7 +303,7 @@ pub fn hicon_to_rgba(hicon: HICON) -> Option<image::RgbaImage> {
                     mask_pixels.resize((stride * mask_h) as usize, 0);
                     unsafe {
                         GetDIBits(
-                            HDC(std::ptr::null_mut()),
+                            hdc,
                             mask,
                             0,
                             mask_h as u32,
@@ -327,6 +336,9 @@ pub fn hicon_to_rgba(hicon: HICON) -> Option<image::RgbaImage> {
     })();
 
     unsafe {
+        if !hdc.0.is_null() {
+            let _ = ReleaseDC(None, hdc);
+        }
         if !color.0.is_null() {
             let _ = DeleteObject(HGDIOBJ(color.0));
         }
@@ -335,4 +347,25 @@ pub fn hicon_to_rgba(hicon: HICON) -> Option<image::RgbaImage> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_256px_icon_with_alpha_from_exe_resources() {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let shell = root.join("System32").join("shell32.dll");
+        let image = extract_icon_image(&shell.to_string_lossy()).expect("shell32.dll icon resource");
+        assert_eq!((image.width(), image.height()), (256, 256));
+        assert!(image.pixels().any(|px| px[3] > 0), "icon has visible pixels");
+        assert!(image.pixels().any(|px| px[3] == 0), "icon keeps transparent pixels");
+    }
+
+    #[test]
+    fn missing_file_yields_no_icon() {
+        let missing = std::env::temp_dir().join("cedro_icon_missing_file.exe");
+        assert!(extract_icon_image(&missing.to_string_lossy()).is_none());
+    }
 }

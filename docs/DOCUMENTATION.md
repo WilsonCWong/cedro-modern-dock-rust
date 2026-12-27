@@ -354,7 +354,8 @@ The binary `CedroModernDock.exe` runs in two modes:
   The UI thread reconciles running slots by exe path, swaps the Recycle Bin module
   icon when its empty state changes, starts preview/icon work, diffs and re-renders.
   Icon extraction for new items runs on background threads and posts
-  `WM_APP_ICON_READY`.
+  `WM_APP_ICON_READY`; failed extractions are not re-queued immediately (they
+  retry on the next dock refresh/relayout) to avoid spinning worker threads.
 - **Preview**: hover timer (420 ms) fires → background query of the app's windows →
   `WM_APP_PREVIEW_RESULT` → popup window positioned, thumbnails registered, fade timer
   drives alpha; row hover shows the close button (native window tracked by a check

@@ -416,6 +416,9 @@ pub struct WatcherResult {
 pub struct IconReadyMsg {
     /// Cache prefix to invalidate (e.g. "program:<exe>" / "folder:<folder>").
     pub prefix: String,
+    /// False when extraction produced no cache file, so it is not retried
+    /// immediately (which would spin a worker thread in a tight loop).
+    pub cached: bool,
 }
 
 pub struct PreviewResultMsg {
@@ -898,22 +901,22 @@ impl DockUi {
         }
         let hwnd = self.hwnd_isize;
         std::thread::spawn(move || {
-            match job {
-                ExtractJob::Program(exe) => {
-                    let _ = winextract::extract_and_cache_icon(&exe);
-                }
-                ExtractJob::Folder(folder) => {
-                    let _ = winextract::extract_and_cache_folder_icon(&folder);
-                }
+            let cached = match job {
+                ExtractJob::Program(exe) => winextract::extract_and_cache_icon(&exe).is_some(),
+                ExtractJob::Folder(folder) => winextract::extract_and_cache_folder_icon(&folder).is_some(),
                 ExtractJob::Running { exe, window } => {
                     if winextract::extract_and_cache_icon(&exe).is_none() {
                         if winextract::extract_and_cache_window_icon(&exe, window).is_none() {
-                            let _ = winextract::extract_and_cache_appx_icon(&exe);
+                            winextract::extract_and_cache_appx_icon(&exe).is_some()
+                        } else {
+                            true
                         }
+                    } else {
+                        true
                     }
                 }
-            }
-            let msg = Box::into_raw(Box::new(IconReadyMsg { prefix }));
+            };
+            let msg = Box::into_raw(Box::new(IconReadyMsg { prefix, cached }));
             post_ptr(hwnd, WM_APP_ICON_READY, msg as isize);
         });
     }
@@ -2435,7 +2438,9 @@ impl DockUi {
                         self.pending_extracts.remove(&msg.prefix);
                         self.icons.invalidate_prefix(&msg.prefix);
                         self.update_icon_refs();
-                        self.ensure_icons();
+                        if msg.cached {
+                            self.ensure_icons();
+                        }
                         self.show_preview_invalidated();
                         self.render_now();
                     }
