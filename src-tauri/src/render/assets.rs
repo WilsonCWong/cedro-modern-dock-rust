@@ -14,6 +14,7 @@ pub fn asset_bytes(file_name: &str) -> Option<&'static [u8]> {
         "start_menu.png" => Some(include_bytes!("../../assets/icons/start_menu.png")),
         "my_computer.png" => Some(include_bytes!("../../assets/icons/my_computer.png")),
         "trash.png" => Some(include_bytes!("../../assets/icons/trash.png")),
+        "trash_empty.png" => Some(include_bytes!("../../assets/icons/trash_empty.png")),
         "control.png" => Some(include_bytes!("../../assets/icons/control.png")),
         "windows_settings.png" => Some(include_bytes!("../../assets/icons/windows_settings.png")),
         "folder.png" => Some(include_bytes!("../../assets/icons/folder.png")),
@@ -161,7 +162,7 @@ mod tests {
     #[test]
     fn bundled_assets_decode() {
         for name in [
-            "settings.png", "start_menu.png", "my_computer.png", "trash.png", "control.png", "windows_settings.png",
+            "settings.png", "start_menu.png", "my_computer.png", "trash.png", "trash_empty.png", "control.png", "windows_settings.png",
             "folder.png", "open-softwares-separator-1.png", "open-softwares-separator-2.png", "logo_256.png", "logo_32.png",
         ] {
             let img = load_asset_rgba(name, 256).unwrap_or_else(|| panic!("asset {name}"));

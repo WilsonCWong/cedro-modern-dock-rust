@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
-use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, ShellExecuteW};
+use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 /// Direct port of the Java LaunchCommand record.
@@ -303,6 +303,38 @@ pub fn empty_recycle_bin() -> Result<(), String> {
         unsafe { CoUninitialize() };
     }
     result
+}
+
+/// Returns whether the Recycle Bin is empty across all drives.
+/// A failed shell query falls back to false (show the full icon, as before).
+///
+/// Call from a COM-initialized thread where possible: an STA thread makes the
+/// all-drives query roughly 4x faster on multi-drive machines.
+pub fn recycle_bin_is_empty() -> bool {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { SHQueryRecycleBinW(PCWSTR(std::ptr::null()), &mut info) }.is_ok();
+    ok && info.i64NumItems <= 0
+}
+
+/// Cached variant for callers that build UI snapshots repeatedly (Settings).
+pub fn recycle_bin_is_empty_cached(max_age: std::time::Duration) -> bool {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> = std::sync::OnceLock::new();
+    let mutex = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((checked_at, empty)) = *guard
+        && checked_at.elapsed() < max_age
+    {
+        return empty;
+    }
+    let empty = recycle_bin_is_empty();
+    *guard = Some((std::time::Instant::now(), empty));
+    empty
 }
 
 /// Sends the left-Windows key using several strategies so the Start menu

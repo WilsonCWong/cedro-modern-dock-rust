@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tiny_skia::Pixmap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -409,6 +410,7 @@ pub struct RunningApp {
 pub struct WatcherResult {
     pub taskbar: Vec<RunningWindowInfo>,
     pub running_pinned: Vec<String>,
+    pub recycle_bin_empty: bool,
 }
 
 pub struct IconReadyMsg {
@@ -504,7 +506,9 @@ pub struct DockUi {
     // watcher / async
     watch_paths: Arc<Mutex<Vec<String>>>,
     watcher_stop: Arc<AtomicBool>,
+    has_recycle_bin: Arc<AtomicBool>,
     pending_extracts: HashSet<String>,
+    recycle_bin_empty: bool,
     timers: Timers,
     // state
     exited: bool,
@@ -599,7 +603,9 @@ impl DockUi {
                 menu: None,
                 watch_paths: Arc::new(Mutex::new(Vec::new())),
                 watcher_stop: Arc::new(AtomicBool::new(false)),
+                has_recycle_bin: Arc::new(AtomicBool::new(false)),
                 pending_extracts: HashSet::new(),
+                recycle_bin_empty: false,
                 timers: Timers {
                     animation: false,
                     discreet: false,
@@ -640,6 +646,15 @@ impl DockUi {
             dpi_scale(self.hwnd)
         };
         let snapshot = self.snapshot.clone();
+        let has_recycle_bin = snapshot
+            .model
+            .items
+            .iter()
+            .any(|it| matches!(it, DockItem::WindowsModule(m) if m.module == "trash"));
+        let was_has_recycle_bin = self.has_recycle_bin.swap(has_recycle_bin, Ordering::SeqCst);
+        if has_recycle_bin && !was_has_recycle_bin {
+            self.recycle_bin_empty = launcher::recycle_bin_is_empty();
+        }
 
         // Rebuild pinned slots, preserving live running/scale state by identity.
         // A hidden Settings item stays in the model (so it can be toggled back
@@ -815,7 +830,7 @@ impl DockUi {
         for slot in self.pinned.iter_mut() {
             slot.icon = match &slot.item {
                 DockItem::Separator(_) => None,
-                _ => pinned_icon_ref(&slot.item),
+                _ => pinned_icon_ref(&slot.item, self.recycle_bin_empty),
             };
         }
         for app in self.running.iter_mut() {
@@ -905,7 +920,10 @@ impl DockUi {
         let hwnd = self.hwnd_isize;
         let paths = self.watch_paths.clone();
         let stop = self.watcher_stop.clone();
+        let has_recycle_bin = self.has_recycle_bin.clone();
         std::thread::spawn(move || {
+            // SHQueryRecycleBinW is several times cheaper in an STA.
+            let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             while !stop.load(Ordering::SeqCst) {
                 let taskbar = get_taskbar_windows();
                 let pinned: Vec<String> = paths.lock().map(|p| p.clone()).unwrap_or_default();
@@ -915,10 +933,11 @@ impl DockUi {
                         running_pinned.push(exe);
                     }
                 }
+                let recycle_bin_empty = has_recycle_bin.load(Ordering::SeqCst) && launcher::recycle_bin_is_empty();
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let msg = Box::into_raw(Box::new(WatcherResult { taskbar, running_pinned }));
+                let msg = Box::into_raw(Box::new(WatcherResult { taskbar, running_pinned, recycle_bin_empty }));
                 post_ptr(hwnd, WM_APP_WATCHER, msg as isize);
                 // Sleep 1200 ms in small slices so exit is responsive.
                 for _ in 0..24 {
@@ -927,6 +946,9 @@ impl DockUi {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+            }
+            if com_initialized {
+                unsafe { CoUninitialize() };
             }
         });
     }
@@ -2212,6 +2234,11 @@ impl DockUi {
     // ------------------------------------------------------------------
 
     fn on_watcher_result(&mut self, result: WatcherResult) {
+        // Recycle Bin module icon follows the shell's empty/full state.
+        let recycle_changed = result.recycle_bin_empty != self.recycle_bin_empty;
+        if recycle_changed {
+            self.recycle_bin_empty = result.recycle_bin_empty;
+        }
         // Pinned program indicators.
         let now = Instant::now();
         for slot in self.pinned.iter_mut() {
@@ -2280,6 +2307,9 @@ impl DockUi {
                 self.hovered = None;
             }
             self.update_item_targets();
+            self.render_now();
+        } else if recycle_changed {
+            self.update_icon_refs();
             self.render_now();
         } else {
             self.ensure_animation_timer();

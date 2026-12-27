@@ -14,7 +14,7 @@ use crate::model::*;
 use crate::render::assets;
 use crate::theme::ThemeColor;
 use crate::theme_render::{self, DockSurface, SurfaceBackground};
-use crate::win32::{icons as winextract, system as winsystem};
+use crate::win32::{icons as winextract, launcher, system as winsystem};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -387,7 +387,7 @@ fn surface_css(surface: &DockSurface) -> (String, String, f64) {
     (background, shadow, radius)
 }
 
-fn icon_data_url_for_item(_core: &AppCore, item: &DockItem) -> Option<String> {
+fn icon_data_url_for_item(_core: &AppCore, item: &DockItem, recycle_bin_empty: bool) -> Option<String> {
     let from_file = |path: &Path| -> Option<String> { assets::data_url_from_file(path, 32) };
     let from_asset = |name: &str| -> Option<String> { assets::data_url_from_asset(name, 32) };
     match item {
@@ -400,7 +400,13 @@ fn icon_data_url_for_item(_core: &AppCore, item: &DockItem) -> Option<String> {
             let file = match m.module.as_str() {
                 "start" => "start_menu.png",
                 "mypc" => "my_computer.png",
-                "trash" => "trash.png",
+                "trash" => {
+                    if recycle_bin_empty {
+                        "trash_empty.png"
+                    } else {
+                        "trash.png"
+                    }
+                }
                 "ctrlpnl" => "control.png",
                 "pconfig" => "windows_settings.png",
                 _ => "",
@@ -447,6 +453,11 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>, selected_dock_id: Option<u32>) ->
         .map(|l| json!({ "name": l.name(), "native": l.native_name() }))
         .collect();
 
+    let recycle_bin_empty = model
+        .items
+        .iter()
+        .any(|it| matches!(it, DockItem::WindowsModule(m) if m.module == "trash"))
+        && launcher::recycle_bin_is_empty_cached(std::time::Duration::from_secs(5));
     let mut items = Vec::new();
     let loc_items: Vec<&DockItem> = model.items.iter().collect();
     for (i, item) in loc_items.iter().enumerate() {
@@ -458,7 +469,7 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>, selected_dock_id: Option<u32>) ->
             DockItem::WindowsModule(_) => (Value::String(loc.text_or("settings.items.kind.module", "Windows module")), "module"),
             DockItem::Settings(_) => (Value::String(loc.text_or("settings.items.kind.settings", "Cedro settings")), "settings"),
         };
-        let icon = icon_data_url_for_item(&core, item);
+        let icon = icon_data_url_for_item(&core, item, recycle_bin_empty);
         items.push(json!({
             "index": i,
             "label": label,

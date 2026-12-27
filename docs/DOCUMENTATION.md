@@ -61,7 +61,12 @@ The binary `CedroModernDock.exe` runs in two modes:
    hidden from that dock via `hideSettingsItem` while remaining in config so it can
    be toggled back in place), Windows module
    (`start`, `mypc`, `trash`, `ctrlpnl`, `pconfig`), program (`.exe`), folder, and
-   separator. Items can be added (program/folder pickers, drag-and-drop, add-module
+   separator. The Recycle Bin module (`trash`) swaps its bundled icon between the
+   full and empty shell icons (`trash.png` / `trash_empty.png`) based on the shell
+   item count (`SHQueryRecycleBinW`), refreshed by the dock watcher only on docks
+   that contain the module; the Settings item list uses the same state-dependent
+   icon with a 5 s cache. Items can be
+   added (program/folder pickers, drag-and-drop, add-module
    modal, separator buttons, context menu), renamed, retargeted, reordered and
    removed from both the Settings list (buttons and pointer drag-reorder with a 2 px
    insertion indicator) and the dock (context menu when icons are unlocked,
@@ -286,7 +291,8 @@ The binary `CedroModernDock.exe` runs in two modes:
   `monitor_work_area_for_device` / `monitor_dpi_for_device` with effective DPI),
   `window_query.rs` (taskbar/open window enumeration, UWP frame resolution, activate,
   close), `icons.rs` (extraction/cache), `launcher.rs` (including `empty_recycle_bin`
-  via `SHEmptyRecycleBinW`), `shortcut.rs` (`.lnk` via `IShellLinkW`/`IPersistFile` +
+  via `SHEmptyRecycleBinW` and `recycle_bin_is_empty` via `SHQueryRecycleBinW`),
+  `shortcut.rs` (`.lnk` via `IShellLinkW`/`IPersistFile` +
   Windows Installer), `system.rs` (auto-start registry, single-instance mutex),
   `mouse_hook.rs` (menu-scoped low-level mouse hook).
 - `ui/` — Settings frontend: `index.html`, `styles.css`, `app.js` (state `S`,
@@ -337,12 +343,15 @@ The binary `CedroModernDock.exe` runs in two modes:
   wakes all docks) and the Tauri event loop of the helper process ends, terminating
   it (WebView2 helpers exit too). `request_app_exit` kills the child if still
   running.
-- **Watcher**: each dock has a background thread looping every 1.2 s (in 50 ms
-  slices), computing `WatcherResult` { taskbar windows, pinned exes with open windows }
-  for that dock's pinned paths and posting a boxed pointer via `WM_APP_WATCHER` to its
-  own window; the UI thread reconciles running slots by exe path, starts
-  preview/icon work, diffs and re-renders. Icon extraction for new items runs on
-  background threads and posts `WM_APP_ICON_READY`.
+- **Watcher**: each dock has a background thread (COM STA initialized for the
+  thread) looping every 1.2 s (in 50 ms slices), computing `WatcherResult` { taskbar
+  windows, pinned exes with open windows, Recycle Bin emptiness via
+  `SHQueryRecycleBinW` when the dock contains the Recycle Bin module } for that
+  dock's pinned paths and posting a boxed pointer via `WM_APP_WATCHER` to its own
+  window; the UI thread reconciles running slots by exe path, swaps the Recycle Bin
+  module icon when its empty state changes, starts preview/icon work, diffs and
+  re-renders. Icon extraction for new items runs on background threads and posts
+  `WM_APP_ICON_READY`.
 - **Preview**: hover timer (420 ms) fires → background query of the app's windows →
   `WM_APP_PREVIEW_RESULT` → popup window positioned, thumbnails registered, fade timer
   drives alpha; row hover shows the close button (native window tracked by a check
@@ -359,7 +368,8 @@ The binary `CedroModernDock.exe` runs in two modes:
   windows + `UpdateLayeredWindow`, window properties (`SetPropW`/`GetPropW`),
   `DwmRegisterThumbnail` / `DwmSetWindowAttribute`
   (cloaking/attributes), `PrivateExtractIcons`, shell image lists, `IShellLinkW` /
-  `IPersistFile`, `ShellExecuteExW`/`CreateProcessW`, `SendInput`, registry Run key,
+  `IPersistFile`, `ShellExecuteExW`/`CreateProcessW`, `SHQueryRecycleBinW`,
+  `SHEmptyRecycleBinW`, `SendInput`, registry Run key,
   `CreateMutexW`, `MessageBoxW`, low-level mouse hook, `DragAcceptFiles`.
 - DirectWrite (layout, font fallback, glyph run analysis), tiny-skia, image crate.
 - Tauri 2 (`tauri` 2.x, `tray-icon`, `image-png`), WebView2 via Tauri for the settings

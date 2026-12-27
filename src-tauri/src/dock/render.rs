@@ -307,8 +307,9 @@ pub fn compose_frame(out: &mut Pixmap, scene: &Pixmap, bar_center: (f32, f32), s
 }
 
 /// Static icon reference for a pinned item (None for separators or items
-/// whose icon is still being extracted).
-pub fn pinned_icon_ref(item: &DockItem) -> Option<IconRef> {
+/// whose icon is still being extracted). `recycle_bin_empty` selects the
+/// Recycle Bin module's empty/full icon.
+pub fn pinned_icon_ref(item: &DockItem, recycle_bin_empty: bool) -> Option<IconRef> {
     match item {
         DockItem::Settings(s) => {
             let name = assets::resource_file_name(&s.path);
@@ -317,7 +318,7 @@ pub fn pinned_icon_ref(item: &DockItem) -> Option<IconRef> {
                 source: IconSource::Asset(name),
             })
         }
-        DockItem::WindowsModule(m) => windows_module_icon_ref(m),
+        DockItem::WindowsModule(m) => windows_module_icon_ref(m, recycle_bin_empty),
         DockItem::Program(p) => {
             let cached = crate::win32::icons::cached_program_icon_path(&p.path);
             if cached.is_file() {
@@ -347,11 +348,17 @@ pub fn pinned_icon_ref(item: &DockItem) -> Option<IconRef> {
     }
 }
 
-fn windows_module_icon_ref(m: &WindowsModuleItem) -> Option<IconRef> {
+fn windows_module_icon_ref(m: &WindowsModuleItem, recycle_bin_empty: bool) -> Option<IconRef> {
     let file = match m.module.as_str() {
         "start" => "start_menu.png",
         "mypc" => "my_computer.png",
-        "trash" => "trash.png",
+        "trash" => {
+            if recycle_bin_empty {
+                "trash_empty.png"
+            } else {
+                "trash.png"
+            }
+        }
         "ctrlpnl" => "control.png",
         "pconfig" => "windows_settings.png",
         _ => return None,
@@ -383,5 +390,22 @@ pub fn running_icon_ref(exe_path: &str) -> Option<IconRef> {
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_bin_module_icon_switches_with_empty_state() {
+        let module = WindowsModuleItem::new("Recycle Bin", "trash");
+        let full = windows_module_icon_ref(&module, false).unwrap();
+        assert_eq!(full.id, "asset:trash.png");
+        assert!(matches!(full.source, IconSource::Asset(ref name) if name == "trash.png"));
+
+        let empty = windows_module_icon_ref(&module, true).unwrap();
+        assert_eq!(empty.id, "asset:trash_empty.png");
+        assert!(matches!(empty.source, IconSource::Asset(ref name) if name == "trash_empty.png"));
     }
 }

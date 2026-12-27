@@ -33,7 +33,8 @@ Settings process.
 - **Items**: programs, folders, `.lnk` shortcuts (launch target, arguments and
   working directory preserved, including Squirrel/Windows Installer shortcuts),
   built-in Windows modules (Start Menu, My Computer, Recycle Bin with an "Empty
-  Recycle Bin" context-menu action, Control Panel, Windows Settings), separators,
+  Recycle Bin" context-menu action and an empty/full state icon, Control Panel,
+  Windows Settings), separators,
   and the Settings item (which can be hidden in favor of the tray icon). Missing
   executables show a localized warning; UAC elevation is handled with the `runas`
   verb.
