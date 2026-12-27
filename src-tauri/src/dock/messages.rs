@@ -47,3 +47,6 @@ pub const PREVIEW_CLOSE_REFRESH_MS: u32 = 500;
 pub const PREVIEW_FADE_TICK_MS: u32 = 12;
 pub const PREVIEW_FADE_MS: f64 = 120.0;
 pub const DISCREET_POLL_MS: u32 = 50;
+/// Recycle Bin shell-state poll cadence (the running-window watcher itself
+/// still ticks every ~1.2 s).
+pub const RECYCLE_BIN_POLL_INTERVAL_MS: u64 = 5000;

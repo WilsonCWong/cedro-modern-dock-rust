@@ -507,6 +507,7 @@ pub struct DockUi {
     watch_paths: Arc<Mutex<Vec<String>>>,
     watcher_stop: Arc<AtomicBool>,
     has_recycle_bin: Arc<AtomicBool>,
+    recycle_poll_now: Arc<AtomicBool>,
     pending_extracts: HashSet<String>,
     recycle_bin_empty: bool,
     timers: Timers,
@@ -604,6 +605,7 @@ impl DockUi {
                 watch_paths: Arc::new(Mutex::new(Vec::new())),
                 watcher_stop: Arc::new(AtomicBool::new(false)),
                 has_recycle_bin: Arc::new(AtomicBool::new(false)),
+                recycle_poll_now: Arc::new(AtomicBool::new(false)),
                 pending_extracts: HashSet::new(),
                 recycle_bin_empty: false,
                 timers: Timers {
@@ -921,9 +923,12 @@ impl DockUi {
         let paths = self.watch_paths.clone();
         let stop = self.watcher_stop.clone();
         let has_recycle_bin = self.has_recycle_bin.clone();
+        let recycle_poll_now = self.recycle_poll_now.clone();
         std::thread::spawn(move || {
             // SHQueryRecycleBinW is several times cheaper in an STA.
             let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let mut recycle_bin_empty = false;
+            let mut last_recycle_poll: Option<Instant> = None;
             while !stop.load(Ordering::SeqCst) {
                 let taskbar = get_taskbar_windows();
                 let pinned: Vec<String> = paths.lock().map(|p| p.clone()).unwrap_or_default();
@@ -933,15 +938,28 @@ impl DockUi {
                         running_pinned.push(exe);
                     }
                 }
-                let recycle_bin_empty = has_recycle_bin.load(Ordering::SeqCst) && launcher::recycle_bin_is_empty();
+                let force_recycle_poll = recycle_poll_now.swap(false, Ordering::SeqCst);
+                if has_recycle_bin.load(Ordering::SeqCst) {
+                    let due = force_recycle_poll
+                        || last_recycle_poll
+                            .map(|at| at.elapsed() >= Duration::from_millis(RECYCLE_BIN_POLL_INTERVAL_MS))
+                            .unwrap_or(true);
+                    if due {
+                        recycle_bin_empty = launcher::recycle_bin_is_empty();
+                        last_recycle_poll = Some(Instant::now());
+                    }
+                } else {
+                    recycle_bin_empty = false;
+                    last_recycle_poll = None;
+                }
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let msg = Box::into_raw(Box::new(WatcherResult { taskbar, running_pinned, recycle_bin_empty }));
                 post_ptr(hwnd, WM_APP_WATCHER, msg as isize);
-                // Sleep 1200 ms in small slices so exit is responsive.
+                // Sleep 1200 ms in small slices so exit and forced polls are responsive.
                 for _ in 0..24 {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) || recycle_poll_now.load(Ordering::SeqCst) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -1956,10 +1974,13 @@ impl DockUi {
                 }
             }
             MenuAction::EmptyRecycleBin => {
-                std::thread::spawn(|| {
+                let poll_now = self.recycle_poll_now.clone();
+                std::thread::spawn(move || {
                     if let Err(e) = launcher::empty_recycle_bin() {
                         debug_log(&format!("empty_recycle_bin failed: {e}"));
                     }
+                    // Refresh the icon immediately instead of waiting for the periodic poll.
+                    poll_now.store(true, Ordering::SeqCst);
                 });
             }
             MenuAction::PinRunning(i) => {

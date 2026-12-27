@@ -64,7 +64,8 @@ The binary `CedroModernDock.exe` runs in two modes:
    separator. The Recycle Bin module (`trash`) swaps its bundled icon between the
    full and empty shell icons (`trash.png` / `trash_empty.png`) based on the shell
    item count (`SHQueryRecycleBinW`), refreshed by the dock watcher only on docks
-   that contain the module; the Settings item list uses the same state-dependent
+   that contain the module (polled every 5 s and forced immediately after the
+   "Empty Recycle Bin" action); the Settings item list uses the same state-dependent
    icon with a 5 s cache. Items can be
    added (program/folder pickers, drag-and-drop, add-module
    modal, separator buttons, context menu), renamed, retargeted, reordered and
@@ -345,12 +346,14 @@ The binary `CedroModernDock.exe` runs in two modes:
   running.
 - **Watcher**: each dock has a background thread (COM STA initialized for the
   thread) looping every 1.2 s (in 50 ms slices), computing `WatcherResult` { taskbar
-  windows, pinned exes with open windows, Recycle Bin emptiness via
-  `SHQueryRecycleBinW` when the dock contains the Recycle Bin module } for that
-  dock's pinned paths and posting a boxed pointer via `WM_APP_WATCHER` to its own
-  window; the UI thread reconciles running slots by exe path, swaps the Recycle Bin
-  module icon when its empty state changes, starts preview/icon work, diffs and
-  re-renders. Icon extraction for new items runs on background threads and posts
+  windows, pinned exes with open windows, Recycle Bin emptiness } for that dock's
+  pinned paths and posting a boxed pointer via `WM_APP_WATCHER` to its own window;
+  the Recycle Bin query (`SHQueryRecycleBinW`) runs only on docks containing the
+  module, is cached in the watcher loop for 5 s between polls, and can be forced
+  early (the Empty Recycle Bin action sets a flag checked during the sleep slices).
+  The UI thread reconciles running slots by exe path, swaps the Recycle Bin module
+  icon when its empty state changes, starts preview/icon work, diffs and re-renders.
+  Icon extraction for new items runs on background threads and posts
   `WM_APP_ICON_READY`.
 - **Preview**: hover timer (420 ms) fires → background query of the app's windows →
   `WM_APP_PREVIEW_RESULT` → popup window positioned, thumbnails registered, fade timer
