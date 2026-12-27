@@ -32,6 +32,7 @@
     check: "M3 8.5 L6.5 12 L13 4.5",
     openLocation: "M2.5 4.5 A1 1 0 0 1 3.5 3.5 H6.5 L8 5 H12.5 A1 1 0 0 1 13.5 6 V12 A1 1 0 0 1 12.5 13 H3.5 A1 1 0 0 1 2.5 12 Z",
     dots: "M5.5 4 h.01 M10.5 4 h.01 M5.5 8 h.01 M10.5 8 h.01 M5.5 12 h.01 M10.5 12 h.01",
+    plus: "M8 3 V13 M3 8 H13",
   };
 
   function icon(name, size) {
@@ -107,6 +108,15 @@
           </div>
           <nav class="nav">${nav}</nav>
           <div class="sidebar-footer">
+            <div class="sidebar-docks">
+              <label>${esc(t("settings.docks.label", "Dock"))}</label>
+              <div class="dock-picker-row">
+                <select id="sel-dock">${dockOptions()}</select>
+                <button class="btn icon mini" id="btn-add-dock" title="${esc(t("settings.docks.add", "Add dock"))}" aria-label="${esc(t("settings.docks.add", "Add dock"))}">${icon("plus", 14)}</button>
+                <button class="btn icon mini danger" id="btn-remove-dock" title="${esc(t("settings.docks.remove", "Remove dock"))}" aria-label="${esc(t("settings.docks.remove", "Remove dock"))}" ${S.canRemoveDock ? "" : "disabled"}>${icon("remove", 14)}</button>
+              </div>
+              <div class="dock-scope-helper">${esc(t("settings.docks.scope.helper", "Items, appearance, positioning and behavior apply to the selected dock. Language, startup and themes are shared."))}</div>
+            </div>
             <label>${esc(t("settings.language.label", "Language"))}</label>
             <select id="lang-side">${languageOptions()}</select>
           </div>
@@ -125,6 +135,17 @@
 
   function languageOptions() {
     return S.languages.map((l, i) => `<option value="${i}" ${i === S.languageIndex ? "selected" : ""}>${esc(l.native)}</option>`).join("");
+  }
+
+  function dockLabel(d) {
+    return fmt(t("settings.docks.name", "Dock {0}"), [d.number]);
+  }
+
+  function dockOptions() {
+    const docks = S.docks || [];
+    return docks
+      .map((d) => `<option value="${d.id}" ${d.id === S.selectedDockId ? "selected" : ""}>${esc(dockLabel(d))}</option>`)
+      .join("");
   }
 
   function sliderCard(id, title, helper, min, max, value, step, unit) {
@@ -394,6 +415,7 @@
     return `
       <h1 class="page-title">${esc(t("settings.tab.general", "General"))}</h1>
       <p class="page-subtitle">${esc(t("settings.general.subtitle", "Startup, behavior and language."))}</p>
+      <div class="section-label">${esc(t("settings.general.application", "Application"))}</div>
       <div class="card">
         <div class="row">
           <div class="col"><div class="card-title">${esc(t("settings.language.label", "Language"))}</div><div class="helper">${esc(t("settings.general.language.helper", "Language of the dock and of this window."))}</div></div>
@@ -402,7 +424,9 @@
       </div>
       <div class="card tight">
         ${toggleRow("isAutoStartEnabled", t("settings.general.startWithWindows", "Start with Windows"), t("settings.general.startWithWindows.helper", "Launch the dock when you sign in to Windows."))}
-        <div class="divider"></div>
+      </div>
+      <div class="section-label">${esc(t("settings.general.thisDock", "Selected dock"))}</div>
+      <div class="card tight">
         ${toggleRow("showUnpinnedRunningApps", t("settings.general.showUnpinnedRunningApps", "Show running programs that aren't pinned on the Dock"), t("settings.general.showUnpinned.helper", "Running apps that are not pinned appear after a separator, like the taskbar."))}
         <div class="divider"></div>
         ${toggleRow("isVerticalDock", t("settings.general.arrangeVertical", "Arrange Dock on the vertical"), t("settings.general.arrangeVertical.helper", "Stack the icons vertically, for a dock on the left or right edge."))}
@@ -451,6 +475,51 @@
     if (ls) ls.addEventListener("change", () => setLanguage(Number(ls.value)));
     const l2 = $("sel-language");
     if (l2) l2.addEventListener("change", () => setLanguage(Number(l2.value)));
+
+    const sd = $("sel-dock");
+    if (sd) sd.addEventListener("change", async () => {
+      try {
+        S = await invoke("settings_select_dock", { dockId: Number(sd.value) });
+        selectedIndex = -1;
+        scrollMemory.content = 0;
+        render();
+      } catch (e) {
+        console.error("dock selection failed", e);
+      }
+    });
+    const addDock = $("btn-add-dock");
+    if (addDock) addDock.addEventListener("click", async () => {
+      try {
+        S = await invoke("settings_add_dock");
+        selectedIndex = -1;
+        scrollMemory.content = 0;
+        render();
+      } catch (e) {
+        console.error("add dock failed", e);
+      }
+    });
+    const removeDock = $("btn-remove-dock");
+    if (removeDock) removeDock.addEventListener("click", async () => {
+      if (!S.canRemoveDock) return;
+      const dockId = S.selectedDockId;
+      const d = (S.docks || []).find((x) => x.id === dockId);
+      const ok = await confirmModal(
+        fmt(t("settings.docks.remove.title", 'Remove "{0}"?'), [d ? dockLabel(d) : ""]),
+        t("settings.docks.remove.message", "The dock and its items are removed. Other docks are not affected."),
+        t("settings.docks.remove.confirm", "Remove"),
+        t("dialog.cancel", "Cancel"),
+        true
+      );
+      if (!ok) return;
+      try {
+        S = await invoke("settings_remove_dock", { dockId });
+        selectedIndex = -1;
+        scrollMemory.content = 0;
+        render();
+      } catch (e) {
+        console.error("remove dock failed", e);
+      }
+    });
 
     document.querySelectorAll("[data-action]").forEach((el) => {
       el.addEventListener("click", (e) => {

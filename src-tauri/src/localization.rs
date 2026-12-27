@@ -247,6 +247,16 @@ mod tests {
                 "settings.general.hideSettingsItem",
                 "settings.general.hideSettingsItem.helper",
                 "settings.items.hiddenOnDock",
+                "settings.docks.label",
+                "settings.docks.name",
+                "settings.docks.add",
+                "settings.docks.remove",
+                "settings.docks.scope.helper",
+                "settings.docks.remove.title",
+                "settings.docks.remove.message",
+                "settings.docks.remove.confirm",
+                "settings.general.application",
+                "settings.general.thisDock",
             ] {
                 let text = map.get(key).cloned().unwrap_or_default();
                 assert!(!text.trim().is_empty(), "{key} for {lang:?}");

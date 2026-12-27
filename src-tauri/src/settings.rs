@@ -19,15 +19,15 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_RESTORE, WNDPROC,
+    CallWindowProcW, DefWindowProcW, EnumChildWindows, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WNDPROC,
 };
 
 pub const PAGE_ITEMS: usize = 0;
@@ -43,7 +43,10 @@ pub const WM_SETTINGS_RELOAD: u32 = 0x8000 + 51;
 
 pub struct AppState {
     pub core: Arc<Mutex<AppCore>>,
+    /// Coordinator window of the dock process (or the dock window in settings mode).
     pub dock_hwnd: AtomicIsize,
+    /// Dock selected in the settings window (0 = fall back to the first dock).
+    pub selected_dock_id: AtomicU32,
 }
 
 impl AppState {
@@ -59,6 +62,26 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Dock id currently targeted by settings commands (falls back to the
+    /// first configured dock when the stored id disappeared).
+    pub fn current_dock_id(&self) -> u32 {
+        let core = match self.core.lock() {
+            Ok(core) => core,
+            Err(_) => return 1,
+        };
+        let wanted = self.selected_dock_id.load(Ordering::SeqCst);
+        if wanted != 0 && core.dock(wanted).is_some() {
+            wanted
+        } else {
+            core.default_dock_id()
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let dock_id = self.current_dock_id();
+        build_state(&self.core, Some(dock_id))
     }
 }
 
@@ -139,8 +162,9 @@ pub fn close_settings_process() {
 }
 
 /// Opens the Settings window in its own process (or focuses/navigates the
-/// existing one). Called from the dock process.
-pub fn open_settings(app: &AppHandle, page: Option<usize>) {
+/// existing one). Called from the dock process; `dock_id` optionally selects
+/// which dock's settings to show.
+pub fn open_settings(app: &AppHandle, page: Option<usize>, dock_id: Option<u32>) {
     wake_dock(app);
     if is_open(app) {
         let hwnd = find_settings_window();
@@ -149,8 +173,10 @@ pub fn open_settings(app: &AppHandle, page: Option<usize>) {
                 let h = HWND(hwnd as *mut std::ffi::c_void);
                 let _ = ShowWindow(h, SW_RESTORE);
                 let _ = SetForegroundWindow(h);
-                if let Some(p) = page {
-                    let _ = PostMessageW(Some(h), WM_SETTINGS_NAVIGATE, WPARAM(p), LPARAM(0));
+                if page.is_some() || dock_id.is_some() {
+                    let page_arg = page.map(|p| p as usize).unwrap_or(usize::MAX);
+                    let dock_arg = dock_id.unwrap_or(0) as isize;
+                    let _ = PostMessageW(Some(h), WM_SETTINGS_NAVIGATE, WPARAM(page_arg), LPARAM(dock_arg));
                 }
             }
             return;
@@ -159,7 +185,11 @@ pub fn open_settings(app: &AppHandle, page: Option<usize>) {
     let dock_hwnd = app.state::<AppState>().dock_hwnd.load(Ordering::SeqCst);
     let Ok(exe) = std::env::current_exe() else { return };
     let page_arg: i64 = page.map(|p| p as i64).unwrap_or(-1);
-    match Command::new(exe).args(["--settings", &page_arg.to_string(), &dock_hwnd.to_string()]).spawn() {
+    let dock_arg: u32 = dock_id.unwrap_or(0);
+    match Command::new(exe)
+        .args(["--settings", &page_arg.to_string(), &dock_hwnd.to_string(), &dock_arg.to_string()])
+        .spawn()
+    {
         Ok(child) => {
             if let Ok(mut guard) = SETTINGS_CHILD.lock() {
                 *guard = Some(child);
@@ -183,7 +213,19 @@ pub fn notify_state_changed(_app: &AppHandle, _core: &Arc<Mutex<AppCore>>) {
 unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_SETTINGS_NAVIGATE {
         if let Some(app) = SETTINGS_APP.get() {
-            let _ = app.emit("navigate", wparam.0 as usize);
+            let state = app.state::<AppState>();
+            if lparam.0 > 0 {
+                let dock_id = lparam.0 as u32;
+                let exists = state.core.lock().map(|core| core.dock(dock_id).is_some()).unwrap_or(false);
+                if exists {
+                    state.selected_dock_id.store(dock_id, Ordering::SeqCst);
+                    let _ = app.emit("state-changed", state.snapshot());
+                }
+            }
+            let page = wparam.0;
+            if page != usize::MAX {
+                let _ = app.emit("navigate", page);
+            }
         }
         return LRESULT(0);
     }
@@ -194,7 +236,7 @@ unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, wparam: WPA
                 let mut core = state.core.lock().unwrap();
                 core.reload_from_disk();
             }
-            let snapshot = build_state(&state.core);
+            let snapshot = state.snapshot();
             let _ = app.emit("state-changed", snapshot);
         }
         return LRESULT(0);
@@ -381,12 +423,23 @@ fn icon_data_url_for_item(_core: &AppCore, item: &DockItem) -> Option<String> {
     .or_else(|| from_asset("folder.png"))
 }
 
-/// Builds the full settings state snapshot (localized strings, items, theme
-/// gallery previews, appearance, positioning and general flags).
-pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
+/// Builds the full settings state snapshot for the selected dock (localized
+/// strings, items, theme gallery previews, appearance, positioning and general
+/// flags), plus the list of docks and the selected dock id.
+pub fn build_state(core: &Arc<Mutex<AppCore>>, selected_dock_id: Option<u32>) -> Value {
     let core = core.lock().unwrap();
-    let model = &core.model;
+    let selected_model = core.dock_or_first(selected_dock_id).cloned().unwrap_or_default();
+    let model = &selected_model;
+    let selected_id = model.id;
     let loc = &core.loc;
+
+    let docks: Vec<Value> = core
+        .config
+        .docks
+        .iter()
+        .enumerate()
+        .map(|(i, d)| json!({ "id": d.id, "number": i + 1 }))
+        .collect();
 
     let strings: serde_json::Map<String, Value> = loc.bundle().iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
     let languages: Vec<Value> = SupportedLanguage::ALL
@@ -510,7 +563,10 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
 
     let dock_rgb = assets::parse_rgb(&model.dock_color_rgb);
     let tint_rgb = assets::parse_rgb(&model.tint_color_rgb);
-    let language_index = SupportedLanguage::ALL.iter().position(|l| *l == model.language).unwrap_or(0);
+    let language_index = SupportedLanguage::ALL
+        .iter()
+        .position(|l| *l == core.config.language)
+        .unwrap_or(0);
 
     let monitors = crate::win32::util::list_monitors();
     let monitor_list: Vec<Value> = monitors
@@ -540,12 +596,15 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
         "strings": strings,
         "languages": languages,
         "languageIndex": language_index,
+        "docks": docks,
+        "selectedDockId": selected_id,
+        "canRemoveDock": core.config.docks.len() > 1,
         "items": items,
         "iconSize": model.icons_size,
         "iconSpacing": model.spacing_between_icons,
-        "transparency": core.dock_transparency_percentage(),
+        "transparency": core.dock_transparency_percentage(selected_id),
         "borderRounding": model.dock_border_rounding,
-        "dockPadding": core.dock_padding(),
+        "dockPadding": core.dock_padding(selected_id),
         "dockColor": { "hex": hex_color(dock_rgb), "rgb": dock_rgb },
         "tintIcons": model.tint_icons,
         "tintColor": { "hex": hex_color(tint_rgb), "rgb": tint_rgb },
@@ -563,8 +622,8 @@ pub fn build_state(core: &Arc<Mutex<AppCore>>) -> Value {
         "isVerticalDock": model.vertical_dock,
         "iconsLocked": model.icons_locked,
         "isDiscreetMode": model.discreet_mode,
-        "discreetModeDelay": core.discreet_mode_delay(),
-        "discreetModeOpacity": core.discreet_mode_opacity(),
+        "discreetModeDelay": core.discreet_mode_delay(selected_id),
+        "discreetModeOpacity": core.discreet_mode_opacity(selected_id),
         "hideSettingsItem": model.hide_settings_item,
         "themeId": active.id(),
         "activeThemeName": active.name(),
@@ -588,7 +647,7 @@ type CmdResult = Result<Value, String>;
 fn apply_and_return(app: &AppHandle) -> CmdResult {
     let state = app.state::<AppState>();
     state.refresh_dock(true);
-    Ok(build_state(&state.core))
+    Ok(state.snapshot())
 }
 
 fn rfd_bytes_placeholder() -> Vec<u8> {
@@ -600,7 +659,7 @@ fn rfd_bytes_placeholder() -> Vec<u8> {
 #[tauri::command]
 pub fn settings_get_state(app: AppHandle) -> Value {
     let state = app.state::<AppState>();
-    build_state(&state.core)
+    state.snapshot()
 }
 
 #[tauri::command]
@@ -608,24 +667,74 @@ pub fn settings_wake(app: AppHandle) {
     wake_dock(&app);
 }
 
-/// Applies a simple appearance/positioning/general field change and persists it.
+#[tauri::command]
+pub fn settings_select_dock(app: AppHandle, dock_id: u32) -> CmdResult {
+    let state = app.state::<AppState>();
+    let exists = state.core.lock().map(|core| core.dock(dock_id).is_some()).unwrap_or(false);
+    if exists {
+        state.selected_dock_id.store(dock_id, Ordering::SeqCst);
+    }
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+pub fn settings_add_dock(app: AppHandle) -> CmdResult {
+    let state = app.state::<AppState>();
+    let new_id = {
+        let mut core = state.core.lock().map_err(|_| "state lock poisoned".to_string())?;
+        core.add_dock()
+    };
+    state.selected_dock_id.store(new_id, Ordering::SeqCst);
+    apply_and_return(&app)
+}
+
+#[tauri::command]
+pub fn settings_remove_dock(app: AppHandle, dock_id: u32) -> CmdResult {
+    let state = app.state::<AppState>();
+    let removed = {
+        let mut core = state.core.lock().map_err(|_| "state lock poisoned".to_string())?;
+        core.remove_dock(dock_id)
+    };
+    if removed {
+        let selected = state.selected_dock_id.load(Ordering::SeqCst);
+        let needs_reselect = selected == dock_id
+            || state.core.lock().map(|core| core.dock(selected).is_none()).unwrap_or(true);
+        if needs_reselect {
+            let fallback = state.core.lock().map(|core| core.default_dock_id()).unwrap_or(1);
+            state.selected_dock_id.store(fallback, Ordering::SeqCst);
+        }
+        state.refresh_dock(true);
+    }
+    Ok(state.snapshot())
+}
+
+/// Applies a simple appearance/positioning/general field change to the selected dock.
 #[tauri::command]
 pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<(), String> {
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let dock_id = {
+            let wanted = state.selected_dock_id.load(Ordering::SeqCst);
+            if wanted != 0 && core.dock(wanted).is_some() {
+                wanted
+            } else {
+                core.default_dock_id()
+            }
+        };
+        let current = core.dock_or_first(Some(dock_id)).cloned().unwrap_or_default();
         match field.as_str() {
             "iconSize" => {
-                let v = value.as_i64().unwrap_or(core.model.icons_size as i64) as i32;
-                core.set_icons_size(v);
+                let v = value.as_i64().unwrap_or(current.icons_size as i64) as i32;
+                core.set_icons_size(dock_id, v);
             }
             "iconSpacing" => {
-                let v = value.as_i64().unwrap_or(core.model.spacing_between_icons as i64) as i32;
-                core.set_spacing_between_icons(v);
+                let v = value.as_i64().unwrap_or(current.spacing_between_icons as i64) as i32;
+                core.set_spacing_between_icons(dock_id, v);
             }
-            "transparency" => core.set_dock_transparency_percentage(value.as_i64().unwrap_or(30) as i32),
-            "borderRounding" => core.set_dock_border_rounding(value.as_i64().unwrap_or(10) as i32),
-            "dockPadding" => core.set_dock_padding(value.as_i64().unwrap_or(10) as i32),
+            "transparency" => core.set_dock_transparency_percentage(dock_id, value.as_i64().unwrap_or(30) as i32),
+            "borderRounding" => core.set_dock_border_rounding(dock_id, value.as_i64().unwrap_or(10) as i32),
+            "dockPadding" => core.set_dock_padding(dock_id, value.as_i64().unwrap_or(10) as i32),
             "dockColor" => {
                 let rgb = parse_hex_rgb(value.as_str().unwrap_or("")).or_else(|| {
                     let r = value.get("r")?.as_u64()? as u8;
@@ -634,10 +743,10 @@ pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<()
                     Some([r, g, b])
                 });
                 if let Some(rgb) = rgb {
-                    core.set_dock_color_rgb(assets::format_rgb(rgb));
+                    core.set_dock_color_rgb(dock_id, assets::format_rgb(rgb));
                 }
             }
-            "tintIcons" => core.set_tint_icons(value.as_bool().unwrap_or(false)),
+            "tintIcons" => core.set_tint_icons(dock_id, value.as_bool().unwrap_or(false)),
             "tintColor" => {
                 let rgb = parse_hex_rgb(value.as_str().unwrap_or("")).or_else(|| {
                     let r = value.get("r")?.as_u64()? as u8;
@@ -646,16 +755,16 @@ pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<()
                     Some([r, g, b])
                 });
                 if let Some(rgb) = rgb {
-                    core.set_tint_color_rgb(assets::format_rgb(rgb));
+                    core.set_tint_color_rgb(dock_id, assets::format_rgb(rgb));
                 }
             }
-            "showUnpinnedRunningApps" => core.set_show_unpinned_running_apps(value.as_bool().unwrap_or(true)),
-            "isVerticalDock" => core.set_vertical_dock(value.as_bool().unwrap_or(false)),
-            "iconsLocked" => core.set_icons_locked(value.as_bool().unwrap_or(true)),
-            "isDiscreetMode" => core.set_discreet_mode(value.as_bool().unwrap_or(false)),
-            "discreetModeDelay" => core.set_discreet_mode_delay(value.as_i64().unwrap_or(300) as i32),
-            "discreetModeOpacity" => core.set_discreet_mode_opacity(value.as_i64().unwrap_or(15) as i32),
-            "hideSettingsItem" => core.set_hide_settings_item(value.as_bool().unwrap_or(false)),
+            "showUnpinnedRunningApps" => core.set_show_unpinned_running_apps(dock_id, value.as_bool().unwrap_or(true)),
+            "isVerticalDock" => core.set_vertical_dock(dock_id, value.as_bool().unwrap_or(false)),
+            "iconsLocked" => core.set_icons_locked(dock_id, value.as_bool().unwrap_or(true)),
+            "isDiscreetMode" => core.set_discreet_mode(dock_id, value.as_bool().unwrap_or(false)),
+            "discreetModeDelay" => core.set_discreet_mode_delay(dock_id, value.as_i64().unwrap_or(300) as i32),
+            "discreetModeOpacity" => core.set_discreet_mode_opacity(dock_id, value.as_i64().unwrap_or(15) as i32),
+            "hideSettingsItem" => core.set_hide_settings_item(dock_id, value.as_bool().unwrap_or(false)),
             "isAutoStartEnabled" => {
                 if value.as_bool().unwrap_or(false) {
                     winsystem::enable_auto_start();
@@ -666,29 +775,28 @@ pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<()
             "isStaticMode" => {
                 let static_mode = value.as_bool().unwrap_or(true);
                 let mode = if static_mode { PositioningMode::Static } else { PositioningMode::Dynamic };
-                let current = core.model.positioning_mode;
-                if current == PositioningMode::Static && mode == PositioningMode::Dynamic {
+                if current.positioning_mode == PositioningMode::Static && mode == PositioningMode::Dynamic {
                     // Switching to dynamic seeds the position with the bar's current screen position.
-                    let pos = current_bar_position(&app);
+                    let pos = current_bar_position(&app, dock_id);
                     if let Some((x, y)) = pos {
-                        core.set_dock_position(x, y);
+                        core.set_dock_position(dock_id, x, y);
                     }
                 }
-                core.set_positioning_mode(mode);
+                core.set_positioning_mode(dock_id, mode);
             }
-            "verticalAnchor" => core.set_vertical_anchor(VerticalAnchor::from_i64(value.as_i64().unwrap_or(0))),
-            "horizontalAnchor" => core.set_horizontal_anchor(HorizontalAnchor::from_i64(value.as_i64().unwrap_or(1))),
-            "topSpacing" => core.set_top_spacing(value.as_i64().unwrap_or(20) as i32),
-            "leftSpacing" => core.set_left_spacing(value.as_i64().unwrap_or(20) as i32),
-            "rightSpacing" => core.set_right_spacing(value.as_i64().unwrap_or(20) as i32),
-            "bottomSpacing" => core.set_bottom_spacing(value.as_i64().unwrap_or(20) as i32),
+            "verticalAnchor" => core.set_vertical_anchor(dock_id, VerticalAnchor::from_i64(value.as_i64().unwrap_or(0))),
+            "horizontalAnchor" => core.set_horizontal_anchor(dock_id, HorizontalAnchor::from_i64(value.as_i64().unwrap_or(1))),
+            "topSpacing" => core.set_top_spacing(dock_id, value.as_i64().unwrap_or(20) as i32),
+            "leftSpacing" => core.set_left_spacing(dock_id, value.as_i64().unwrap_or(20) as i32),
+            "rightSpacing" => core.set_right_spacing(dock_id, value.as_i64().unwrap_or(20) as i32),
+            "bottomSpacing" => core.set_bottom_spacing(dock_id, value.as_i64().unwrap_or(20) as i32),
             "staticMonitor" => {
                 let name = value
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                core.set_static_monitor(name);
+                core.set_static_monitor(dock_id, name);
             }
             _ => return Err(format!("unknown field '{field}'")),
         }
@@ -697,10 +805,68 @@ pub fn settings_update(app: AppHandle, field: String, value: Value) -> Result<()
     Ok(())
 }
 
-/// Current visible bar position on screen (physical pixels), queried from the dock window.
-fn current_bar_position(app: &AppHandle) -> Option<(f64, f64)> {
-    let state = app.state::<AppState>();
-    let hwnd = state.dock_hwnd.load(Ordering::SeqCst);
+struct FindDockCtx {
+    dock_id: u32,
+    found: isize,
+}
+
+fn dock_window_matches(hwnd: HWND, dock_id: u32) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) };
+    let class = if len > 0 {
+        crate::win32::util::from_wide(&buf[..len as usize])
+    } else {
+        String::new()
+    };
+    if class != crate::dock::DOCK_CLASS {
+        return false;
+    }
+    let name = wide_str("CedroDockId");
+    let prop = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetPropW(hwnd, windows::core::PCWSTR(name.as_ptr()))
+    };
+    !prop.0.is_null() && prop.0 as usize as u32 == dock_id
+}
+
+unsafe extern "system" fn find_dock_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut FindDockCtx) };
+    if dock_window_matches(hwnd, ctx.dock_id) {
+        ctx.found = hwnd.0 as isize;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+unsafe extern "system" fn find_dock_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = lparam.0 as *mut FindDockCtx;
+    if unsafe { (*ctx).found } != 0 {
+        return BOOL(0);
+    }
+    if dock_window_matches(hwnd, unsafe { (*ctx).dock_id }) {
+        unsafe { (*ctx).found = hwnd.0 as isize };
+        return BOOL(0);
+    }
+    // Dock windows are WS_CHILD of the desktop's SHELLDLL_DefView, so they are
+    // not top-level windows; enumerate descendants of every top-level window.
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(find_dock_child_proc), lparam);
+        if (*ctx).found != 0 { BOOL(0) } else { BOOL(1) }
+    }
+}
+
+/// Finds the dock window belonging to `dock_id` via its window property.
+fn find_dock_window(dock_id: u32) -> isize {
+    let mut ctx = FindDockCtx { dock_id, found: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(find_dock_proc), LPARAM(&mut ctx as *mut FindDockCtx as isize));
+    }
+    ctx.found
+}
+
+/// Current visible bar position on screen (physical pixels), queried from the
+/// dock window belonging to `dock_id`.
+fn current_bar_position(_app: &AppHandle, dock_id: u32) -> Option<(f64, f64)> {
+    let hwnd = find_dock_window(dock_id);
     if hwnd == 0 {
         return None;
     }
@@ -709,11 +875,7 @@ fn current_bar_position(app: &AppHandle) -> Option<(f64, f64)> {
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut rect).ok()?;
     }
-    let headroom = crate::win32::util::dpi_scale(h);
-    let _ = headroom;
-    // The dock answers with its visible bar position; the headroom in pixels is
-    // derived from the window/bar delta exposed by the dock through its layout:
-    // approximate using the current DPI headroom stored in the window property.
+    // The visible bar is inset from the window by the headroom stored by the dock.
     let bar_x = rect.left as f64 + dock_headroom_px(h);
     let bar_y = rect.top as f64 + dock_headroom_px(h);
     Some((bar_x, bar_y))
@@ -734,6 +896,15 @@ fn wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn active_dock_id(state: &AppState, core: &AppCore) -> u32 {
+    let wanted = state.selected_dock_id.load(Ordering::SeqCst);
+    if wanted != 0 && core.dock(wanted).is_some() {
+        wanted
+    } else {
+        core.default_dock_id()
+    }
+}
+
 #[tauri::command]
 pub fn settings_add_program(app: AppHandle) -> CmdResult {
     let picked = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file();
@@ -742,7 +913,8 @@ pub fn settings_add_program(app: AppHandle) -> CmdResult {
         let state = app.state::<AppState>();
         {
             let mut core = state.core.lock().unwrap();
-            core.add_item(DockItem::Program(ProgramItem::new(sel.label, sel.executable_path)));
+            let dock_id = active_dock_id(&state, &core);
+            core.add_item(dock_id, DockItem::Program(ProgramItem::new(sel.label, sel.executable_path)));
         }
     }
     apply_and_return(&app)
@@ -761,7 +933,8 @@ pub fn settings_add_folder(app: AppHandle) -> CmdResult {
         let state = app.state::<AppState>();
         {
             let mut core = state.core.lock().unwrap();
-            core.add_item(DockItem::Folder(FolderItem::new(label, path)));
+            let dock_id = active_dock_id(&state, &core);
+            core.add_item(dock_id, DockItem::Folder(FolderItem::new(label, path)));
         }
     }
     apply_and_return(&app)
@@ -780,7 +953,8 @@ pub fn settings_add_module(app: AppHandle, module: String) -> CmdResult {
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().unwrap();
-        core.add_item(DockItem::WindowsModule(WindowsModuleItem::new(label, module)));
+        let dock_id = active_dock_id(&state, &core);
+        core.add_item(dock_id, DockItem::WindowsModule(WindowsModuleItem::new(label, module)));
     }
     apply_and_return(&app)
 }
@@ -790,9 +964,10 @@ pub fn settings_add_separator(app: AppHandle, after_index: Option<i64>) -> CmdRe
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().unwrap();
+        let dock_id = active_dock_id(&state, &core);
         match after_index {
-            Some(i) if i >= 0 => core.insert_item(i as usize + 1, DockItem::Separator(Default::default())),
-            _ => core.add_item(DockItem::Separator(Default::default())),
+            Some(i) if i >= 0 => core.insert_item(dock_id, i as usize + 1, DockItem::Separator(Default::default())),
+            _ => core.add_item(dock_id, DockItem::Separator(Default::default())),
         }
     }
     apply_and_return(&app)
@@ -803,7 +978,8 @@ pub fn settings_remove_item(app: AppHandle, index: i64) -> CmdResult {
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().unwrap();
-        core.remove_item(index.max(0) as usize);
+        let dock_id = active_dock_id(&state, &core);
+        core.remove_item(dock_id, index.max(0) as usize);
     }
     apply_and_return(&app)
 }
@@ -813,9 +989,11 @@ pub fn settings_move_item_up(app: AppHandle, index: i64) -> CmdResult {
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().unwrap();
+        let dock_id = active_dock_id(&state, &core);
+        let len = core.dock(dock_id).map(|d| d.items.len()).unwrap_or(0);
         let i = index.max(0) as usize;
-        if i > 0 && i < core.model.items.len() {
-            core.swap_items(i, i - 1);
+        if i > 0 && i < len {
+            core.swap_items(dock_id, i, i - 1);
         }
     }
     apply_and_return(&app)
@@ -826,9 +1004,11 @@ pub fn settings_move_item_down(app: AppHandle, index: i64) -> CmdResult {
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().unwrap();
+        let dock_id = active_dock_id(&state, &core);
+        let len = core.dock(dock_id).map(|d| d.items.len()).unwrap_or(0);
         let i = index.max(0) as usize;
-        if i + 1 < core.model.items.len() {
-            core.swap_items(i, i + 1);
+        if i + 1 < len {
+            core.swap_items(dock_id, i, i + 1);
         }
     }
     apply_and_return(&app)
@@ -841,10 +1021,12 @@ pub fn settings_move_item(app: AppHandle, from_index: i64, to_gap_index: i64) ->
     let state = app.state::<AppState>();
     {
         let mut core = state.core.lock().unwrap();
+        let dock_id = active_dock_id(&state, &core);
+        let len = core.dock(dock_id).map(|d| d.items.len()).unwrap_or(0);
         let from = from_index.max(0) as usize;
         let to = to_gap_index.max(0) as usize;
-        if from < core.model.items.len() {
-            core.move_item_gap(from, to);
+        if from < len {
+            core.move_item_gap(dock_id, from, to);
         }
     }
     apply_and_return(&app)
@@ -904,7 +1086,8 @@ pub fn settings_create_theme(app: AppHandle, name: String) -> CmdResult {
     let state = app.state::<AppState>();
     let (result, folder) = {
         let mut core = state.core.lock().unwrap();
-        let r = core.create_theme_from_current(name.trim());
+        let dock_id = active_dock_id(&state, &core);
+        let r = core.create_theme_from_current(dock_id, name.trim());
         let folder = r.as_ref().ok().and_then(|t| t.directory.clone()).unwrap_or_else(|| core.themes.themes_directory().to_path_buf());
         (r, folder)
     };

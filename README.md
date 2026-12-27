@@ -20,6 +20,11 @@ Settings process.
 
 ## Features
 
+- **Multiple docks**: each dock has its own items, appearance, positioning and
+  behavior settings (show unpinned apps, vertical layout, icon lock, hidden Settings
+  item, discreet mode); the active theme, language and "Start with Windows" are
+  shared. Add, remove and switch docks from the Settings sidebar; the last dock cannot
+  be removed.
 - **Dock bar**: horizontal or vertical, translucent rounded panel with configurable
   color, transparency, rounding and padding; hover zoom (1.3× default, theme
   overridable), running indicators, separators, drag-reorder (icons unlocked) and
@@ -51,33 +56,36 @@ Settings process.
   dock surface (solid/gradient/shadow/highlight/border/skin images), hover zoom,
   indicators, separators, tooltips, menus and popups.
 - **Settings window**: six pages (Dock items, Icons Customization, Dock
-  Customization, Themes, Dock Positioning, General) with drag-reorder item list,
-  sliders with live dock updates, toggles, color presets + custom color picker,
-  language selector (sidebar + General), modals for add-module / create / delete /
-  messages / acknowledgements.
+  Customization, Themes, Dock Positioning, General) with a sidebar dock picker
+  (switch/add/remove docks), drag-reorder item list, sliders with live dock updates,
+  toggles, color presets + custom color picker, language selector (sidebar +
+  General), modals for add-module / create / delete / messages / acknowledgements.
 - **Localization**: 21 languages, English fallback for missing keys; dock tooltip,
   context menus, Settings window and tray menu follow the selected language.
 - **System integration**: tray icon (Open Settings / Exit, left click opens
   Settings), start with Windows (registry, enabled by default on first run),
   single-instance guard with localized warning, per-monitor DPI awareness v2,
   crash logger (`crash-log.txt`).
-- **Data compatibility**: `%APPDATA%\CedroModernDock\config.json` (same keys,
-  polymorphic `@type` items, numeric enums, UTF-8 BOM tolerated), `Themes\`,
-  `iconsCache\` (`program_<sha256>.png`, `folder_v3_<sha256>.png`).
+- **Data compatibility**: `%APPDATA%\CedroModernDock\config.json` (same keys plus a
+  `docks` list; legacy single-dock configs load as one dock and the first dock is
+  still mirrored at the top level; polymorphic `@type` items, numeric enums, UTF-8
+  BOM tolerated), `Themes\`, `iconsCache\` (`program_<sha256>.png`,
+  `folder_v3_<sha256>.png`).
 
 ## How it works
 
 ```
 CedroModernDock.exe                      (dock process — always resident)
- ├─ native Win32 layered window (WS_CHILD of SHELLDLL_DefView / WorkerW / Progman)
- │   rendered with tiny-skia + DirectWrite glyph-run alpha textures
- │   presented with UpdateLayeredWindow
+ ├─ hidden coordinator window (CedroDockHost) owning dock lifecycle/refresh
+ ├─ one native Win32 layered window per configured dock (WS_CHILD of
+ │   SHELLDLL_DefView / WorkerW / Progman), rendered with tiny-skia + DirectWrite
+ │   glyph-run alpha textures and presented with UpdateLayeredWindow
  ├─ Tauri 2 runtime: tray icon only (no webview is ever created here)
- ├─ watcher thread (running windows, 1.2 s) + icon-extraction threads
+ ├─ per-dock watcher thread (running windows, 1.2 s) + icon-extraction threads
  └─ spawns on demand:
-      CedroModernDock.exe --settings <page> <dock_hwnd>   (settings process)
+      CedroModernDock.exe --settings <page> <coordinator_hwnd> <dock_id>
         └─ Tauri 2 + WebView2 window hosting ui/ (vanilla HTML/CSS/JS)
-           writes config.json, posts WM_APP_REFRESH to the dock, exits on close
+           writes config.json, posts WM_APP_REFRESH to the coordinator, exits on close
 ```
 
 - **Why native Win32 for the dock?** On current Windows 11 builds a window that is
@@ -101,9 +109,9 @@ src-tauri/            Rust crate (cedro-modern-dock, bin CedroModernDock)
     main.rs           entry point: dock process vs `--settings` helper process
     lib.rs            Tauri setup, tray, invoke handlers, exit handling
     settings.rs       settings window backend + Tauri commands (runs in the settings process)
-    core.rs           AppCore: model + repository + localizer + themes, mutation helpers
-    model.rs          DockModel, items, enums, defaults, clamping, JSON shape
-    config.rs         config.json repository (BOM tolerant, unknown keys ignored)
+    core.rs           AppCore: AppModel + repository + localizer + themes, mutation helpers
+    model.rs          AppModel (shared settings + docks), DockModel, items, enums, defaults, JSON shape
+    config.rs         config.json repository (BOM tolerant, unknown keys ignored, legacy migration)
     positioning.rs    static anchors / dynamic position resolution
     discreet.rs       monotonic idle state for discreet mode
     localization.rs   21 language bundles

@@ -17,7 +17,7 @@ use crate::win32::util::{cursor_pos, lparam_xy, make_lparam_xy};
 use tiny_skia::Pixmap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, MA_NOACTIVATE, SW_HIDE,
+    DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, MA_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -188,6 +188,14 @@ pub struct MenuWindow {
     pub canvas_y: i32,
     pub scale: f64,
     pub hovered: Option<usize>,
+}
+
+impl Drop for MenuWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
 }
 
 unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

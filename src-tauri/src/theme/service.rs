@@ -161,8 +161,14 @@ impl ThemeService {
 
     /// Creates an editable theme from the current dock settings and the active
     /// theme, so theme authors start from what they see.
-    pub fn create_from_current(&mut self, name: &str, author: Option<&str>, model: &DockModel) -> Result<LoadedTheme, ThemeError> {
-        let active = self.active_theme(&model.theme_id);
+    pub fn create_from_current(
+        &mut self,
+        name: &str,
+        author: Option<&str>,
+        model: &DockModel,
+        theme_id: &str,
+    ) -> Result<LoadedTheme, ThemeError> {
+        let active = self.active_theme(theme_id);
         let active_manifest = &active.manifest;
         let base_id = Self::slug(name);
         let mut id = base_id.clone();
@@ -433,18 +439,18 @@ mod tests {
     fn create_from_current_copies_settings_and_avoids_ids() {
         let f = Fixture::new("create");
         let mut service = f.service();
-        let first = service.create_from_current("Mon Thème", Some("Moi"), &DockModel::default()).unwrap();
+        let first = service.create_from_current("Mon Thème", Some("Moi"), &DockModel::default(), "cedro").unwrap();
         assert_eq!(first.id(), "mon-theme");
         assert_eq!(first.name(), "Mon Thème");
         assert_eq!(first.manifest.author.as_deref(), Some("Moi"));
-        let second = service.create_from_current("Mon Thème", None, &DockModel::default()).unwrap();
+        let second = service.create_from_current("Mon Thème", None, &DockModel::default(), "cedro").unwrap();
         assert_eq!(second.id(), "mon-theme-2");
         assert_eq!(second.manifest.author, None);
         assert!(first.warnings.is_empty());
         assert!(f.themes_dir.join("mon-theme").join("theme.json").is_file());
-        let third = service.create_from_current("Mon Thème", None, &DockModel::default()).unwrap();
+        let third = service.create_from_current("Mon Thème", None, &DockModel::default(), "cedro").unwrap();
         assert_eq!(third.id(), "mon-theme-3");
-        let cedro = service.create_from_current("Cedro", None, &DockModel::default()).unwrap();
+        let cedro = service.create_from_current("Cedro", None, &DockModel::default(), "cedro").unwrap();
         assert_eq!(cedro.id(), "cedro-2");
 
         let mut model = DockModel::default();
@@ -452,7 +458,7 @@ mod tests {
         model.dock_border_rounding = 17;
         model.dock_padding = 6;
         model.dock_transparency = 0.4;
-        let copy = service.create_from_current("Copy", None, &model).unwrap();
+        let copy = service.create_from_current("Copy", None, &model, "cedro").unwrap();
         let d = copy.manifest.dock.unwrap();
         assert_eq!(d.background.as_deref(), Some("#FF0A141E"));
         assert_eq!(d.corner_radius, Some(17));
@@ -468,9 +474,8 @@ mod tests {
         let mut service = f.service();
         let all: Vec<LoadedTheme> = service.themes().to_vec();
         for source in all {
-            let mut model = DockModel::default();
-            model.theme_id = source.id().to_string();
-            let created = service.create_from_current(&format!("From {}", source.id()), None, &model).unwrap();
+            let model = DockModel::default();
+            let created = service.create_from_current(&format!("From {}", source.id()), None, &model, source.id()).unwrap();
             assert!(created.warnings.is_empty(), "{}: {:?}", source.id(), created.warnings);
             assert_eq!(source.manifest.menu.as_ref().and_then(|m| m.accent.clone()), created.manifest.menu.as_ref().and_then(|m| m.accent.clone()));
             assert_eq!(source.manifest.icons.as_ref().and_then(|i| i.hover_zoom), created.manifest.icons.as_ref().and_then(|i| i.hover_zoom));

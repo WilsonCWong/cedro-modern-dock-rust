@@ -171,6 +171,15 @@ unsafe extern "system" fn close_btn_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM
     }
 }
 
+impl Drop for PreviewPopup {
+    fn drop(&mut self) {
+        self.clear_rows();
+        if !self.hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
 pub struct PreviewPopup {
     pub hwnd: HWND,
     dock_hwnd: isize,

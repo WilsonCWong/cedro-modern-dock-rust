@@ -1,10 +1,11 @@
-//! Persistence of `DockModel` to `%APPDATA%\CedroModernDock\config.json`.
+//! Persistence of `AppModel` to `%APPDATA%\CedroModernDock\config.json`.
 //!
-//! Unknown properties are ignored. A missing, empty, corrupt or `null` file is
-//! replaced by a fresh default configuration (which contains only the settings
-//! item); `was_default_created` is then true for that load.
+//! Unknown properties are ignored. Legacy single-dock flat configs load as one
+//! dock. A missing, empty, corrupt or `null` file is replaced by a fresh
+//! default configuration (one dock containing only the settings item);
+//! `was_default_created` is then true for that load.
 
-use crate::model::DockModel;
+use crate::model::AppModel;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,7 @@ impl ConfigRepository {
         &self.path
     }
 
-    pub fn save(&self, model: &DockModel) {
+    pub fn save(&self, model: &AppModel) {
         if let Some(dir) = self.path.parent() {
             if !dir.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(dir);
@@ -39,14 +40,14 @@ impl ConfigRepository {
         match serde_json::to_string_pretty(model) {
             Ok(json) => {
                 if let Err(e) = fs::write(&self.path, json) {
-                    eprintln!("Error saving the DockModel: {e}");
+                    eprintln!("Error saving the AppModel: {e}");
                 }
             }
-            Err(e) => eprintln!("Error serializing the DockModel: {e}"),
+            Err(e) => eprintln!("Error serializing the AppModel: {e}"),
         }
     }
 
-    pub fn load(&mut self) -> DockModel {
+    pub fn load(&mut self) -> AppModel {
         self.was_default_created = false;
         let existing = fs::metadata(&self.path).map(|m| m.len() > 0).unwrap_or(false);
         if existing {
@@ -55,8 +56,11 @@ impl ConfigRepository {
                     // Only a JSON object is a configuration; a literal null,
                     // array or scalar is replaced by a fresh default config.
                     Ok(serde_json::Value::Object(map)) => {
-                        match serde_json::from_value::<DockModel>(serde_json::Value::Object(map)) {
-                            Ok(model) => return model,
+                        match serde_json::from_value::<AppModel>(serde_json::Value::Object(map)) {
+                            Ok(mut model) => {
+                                model.normalize();
+                                return model;
+                            }
                             Err(e) => {
                                 eprintln!("Error reading config.json, creating default: {e}");
                                 return self.create_and_save_default();
@@ -78,10 +82,9 @@ impl ConfigRepository {
         self.create_and_save_default()
     }
 
-    fn create_and_save_default(&mut self) -> DockModel {
+    fn create_and_save_default(&mut self) -> AppModel {
         self.was_default_created = true;
-        let mut model = DockModel::default();
-        model.load_default_items();
+        let model = AppModel::default();
         self.save(&model);
         model
     }
@@ -90,7 +93,7 @@ impl ConfigRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DockItem, FolderItem, ProgramItem, SettingsItem, SupportedLanguage};
+    use crate::model::{DockItem, DockModel, FolderItem, ProgramItem, SettingsItem, SupportedLanguage};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -105,6 +108,14 @@ mod tests {
         dir
     }
 
+    fn app_with(model: DockModel) -> AppModel {
+        AppModel {
+            language: SupportedLanguage::EnUs,
+            theme_id: "cedro".into(),
+            docks: vec![model],
+        }
+    }
+
     #[test]
     fn saves_and_loads_shortcut_launch_details() {
         let dir = temp_dir("repo");
@@ -116,9 +127,9 @@ mod tests {
         p.arguments = "--profile-directory=\"Profile 2\"".into();
         p.working_directory = Some(r"C:\working folder".into());
         model.add_item(DockItem::Program(p));
-        repo.save(&model);
+        repo.save(&app_with(model));
         let loaded = repo.load();
-        match &loaded.items[0] {
+        match &loaded.docks[0].items[0] {
             DockItem::Program(p) => {
                 assert_eq!(p.executable_path(), r"C:\tools\Editor.exe");
                 assert_eq!(p.launch_path.as_deref(), Some(r"C:\tools\Update.exe"));
@@ -137,8 +148,9 @@ mod tests {
         let mut repo = ConfigRepository::new(&path);
         let model = repo.load();
         assert!(repo.was_default_created);
-        assert_eq!(model.items.len(), 1);
-        assert!(matches!(model.items[0], DockItem::Settings(_)));
+        assert_eq!(model.docks.len(), 1);
+        assert_eq!(model.docks[0].items.len(), 1);
+        assert!(matches!(model.docks[0].items[0], DockItem::Settings(_)));
         let mut repo2 = ConfigRepository::new(&path);
         repo2.load();
         assert!(!repo2.was_default_created);
@@ -154,7 +166,8 @@ mod tests {
             let mut repo = ConfigRepository::new(&path);
             let model = repo.load();
             assert!(repo.was_default_created, "content {content:?}");
-            assert_eq!(model.items.len(), 1);
+            assert_eq!(model.docks.len(), 1);
+            assert_eq!(model.docks[0].items.len(), 1);
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -167,8 +180,9 @@ mod tests {
         let mut repo = ConfigRepository::new(&path);
         let model = repo.load();
         assert!(!repo.was_default_created);
-        assert_eq!(model.icons_size, 32);
-        assert_eq!(model.dock_padding, 10);
+        assert_eq!(model.docks.len(), 1);
+        assert_eq!(model.docks[0].icons_size, 32);
+        assert_eq!(model.docks[0].dock_padding, 10);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -178,7 +192,7 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(&path, r#"{ "items": [] }"#).unwrap();
         let mut repo = ConfigRepository::new(&path);
-        assert!(repo.load().icons_locked);
+        assert!(repo.load().docks[0].icons_locked);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -189,15 +203,15 @@ mod tests {
         fs::write(&path, r#"{"autoHide":true,"autoHideDelay":450,"discreetModeOpacity":40}"#).unwrap();
         let mut repo = ConfigRepository::new(&path);
         let mut m = repo.load();
-        assert!(m.discreet_mode);
-        assert_eq!(m.discreet_mode_delay, 450);
-        assert_eq!(m.discreet_mode_opacity, 40);
-        m.discreet_mode_delay = 650;
+        assert!(m.docks[0].discreet_mode);
+        assert_eq!(m.docks[0].discreet_mode_delay, 450);
+        assert_eq!(m.docks[0].discreet_mode_opacity, 40);
+        m.docks[0].discreet_mode_delay = 650;
         repo.save(&m);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"autoHide\""));
         assert!(text.contains("\"discreetModeOpacity\""));
-        assert_eq!(repo.load().discreet_mode_delay, 650);
+        assert_eq!(repo.load().docks[0].discreet_mode_delay, 650);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -208,20 +222,52 @@ mod tests {
         let mut repo = ConfigRepository::new(&path);
         let mut model = DockModel::default();
         model.icons_locked = false;
-        model.language = SupportedLanguage::PtBr;
         model.add_item(DockItem::Folder(FolderItem::new("Projects", r"C:\Projects")));
         model.add_item(DockItem::Separator(Default::default()));
         model.add_item(DockItem::Settings(SettingsItem::default()));
         model.set_dock_position(718.5, 28.2);
-        repo.save(&model);
+        let app = AppModel {
+            language: SupportedLanguage::PtBr,
+            theme_id: "cedro".into(),
+            docks: vec![model],
+        };
+        repo.save(&app);
         let loaded = repo.load();
-        assert_eq!(loaded.items.len(), 3);
-        assert_eq!(loaded.items[0], DockItem::Folder(FolderItem::new("Projects", r"C:\Projects")));
-        assert!(loaded.items[1].is_separator());
-        assert!(!loaded.icons_locked);
+        let d = &loaded.docks[0];
+        assert_eq!(d.items.len(), 3);
+        assert_eq!(d.items[0], DockItem::Folder(FolderItem::new("Projects", r"C:\Projects")));
+        assert!(d.items[1].is_separator());
+        assert!(!d.icons_locked);
         assert_eq!(loaded.language, SupportedLanguage::PtBr);
-        assert_eq!(loaded.dock_position_x, 718.5);
-        assert_eq!(loaded.dock_position_y, 28.2);
+        assert_eq!(d.dock_position_x, 718.5);
+        assert_eq!(d.dock_position_y, 28.2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_flat_config_loads_and_multi_dock_config_round_trips() {
+        let dir = temp_dir("multi");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"items":[{"@type":"separatorItem"}],"language":"PT_BR","themeId":"givre"}"#).unwrap();
+        let mut repo = ConfigRepository::new(&path);
+        let mut app = repo.load();
+        assert_eq!(app.language, SupportedLanguage::PtBr);
+        assert_eq!(app.theme_id, "givre");
+        assert_eq!(app.docks.len(), 1);
+        assert_eq!(app.docks[0].id, 1);
+
+        let mut second = DockModel::default();
+        second.id = 2;
+        second.vertical_dock = true;
+        second.icons_size = 48;
+        app.docks.push(second);
+        repo.save(&app);
+        let loaded = repo.load();
+        assert_eq!(loaded.docks.len(), 2);
+        assert_eq!(loaded.docks[1].id, 2);
+        assert!(loaded.docks[1].vertical_dock);
+        assert_eq!(loaded.docks[1].icons_size, 48);
+        assert_eq!(loaded.docks[0].items.len(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 }

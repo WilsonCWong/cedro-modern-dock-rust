@@ -29,6 +29,8 @@ pub const WM_APP_SETTINGS_CLOSED: u32 = WM_APP_BASE + 11;
 pub const WM_APP_WAKE: u32 = WM_APP_BASE + 12;
 /// Quit the application.
 pub const WM_APP_EXIT: u32 = WM_APP_BASE + 13;
+/// Refresh a dock window from the shared in-memory core without reloading disk.
+pub const WM_APP_REFRESH_LOCAL: u32 = WM_APP_BASE + 14;
 
 pub const TIMER_ANIMATION: usize = 1;
 pub const TIMER_TOOLTIP: usize = 2;

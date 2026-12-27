@@ -52,7 +52,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GWLP_USERDATA, IsWindowVisible, KillTimer,
     LoadCursorW, PostMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
     CREATESTRUCTW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CONTEXTMENU,
@@ -62,33 +62,240 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const DOCK_CLASS: &str = "CedroDockWindow";
+const DOCK_HOST_CLASS: &str = "CedroDockHost";
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
-static DOCK_PTR: AtomicIsize = AtomicIsize::new(0);
+/// Coordinator window that owns every dock window and handles refresh/wake
+/// messages from the settings process.
+static HOST_PTR: AtomicIsize = AtomicIsize::new(0);
+/// All live dock window handles (used to broadcast in-process refreshes).
+static DOCK_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-/// Raw pointer to the live DockUi (UI thread only), used by the dock WndProc.
-pub fn set_dock_ptr(ptr: *mut DockUi) {
-    DOCK_PTR.store(ptr as isize, Ordering::SeqCst);
+struct DockHost {
+    hwnd: HWND,
+    hwnd_isize: isize,
+    app: AppHandle,
+    core: Arc<Mutex<AppCore>>,
+    docks: Vec<Box<DockUi>>,
+    exited: bool,
 }
 
-/// Shuts the dock window down if it is currently alive (used on app exit).
+impl DockHost {
+    fn create(app: AppHandle, core: Arc<Mutex<AppCore>>) -> Result<Box<DockHost>, String> {
+        unsafe {
+            register_window_class(DOCK_HOST_CLASS, Some(host_wndproc));
+            let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let class_w = wide(DOCK_HOST_CLASS);
+            let title_w = wide("Cedro Modern Dock Host");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::PCWSTR(class_w.as_ptr()),
+                windows::core::PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let hwnd_isize = hwnd_raw(hwnd);
+            let mut host = Box::new(DockHost {
+                hwnd,
+                hwnd_isize,
+                app,
+                core,
+                docks: Vec::new(),
+                exited: false,
+            });
+            host.sync_docks();
+            Ok(host)
+        }
+    }
+
+    pub fn hwnd_raw(&self) -> isize {
+        self.hwnd_isize
+    }
+
+    fn broadcast(&self, msg: u32, wparam: usize, lparam: isize) {
+        for ui in &self.docks {
+            unsafe {
+                let _ = PostMessageW(Some(ui.hwnd), msg, WPARAM(wparam), LPARAM(lparam));
+            }
+        }
+    }
+
+    fn publish_hwnds(&self) {
+        if let Ok(mut list) = DOCK_HWNDS.lock() {
+            *list = self.docks.iter().map(|ui| ui.hwnd_isize).collect();
+        }
+    }
+
+    fn reload_and_sync(&mut self) {
+        let old_language = self.core.lock().map(|c| c.config.language).ok();
+        if let Ok(mut core) = self.core.lock() {
+            core.reload_from_disk();
+        }
+        let new_language = self.core.lock().map(|c| c.config.language).ok();
+        if old_language != new_language {
+            crate::refresh_tray_menu(&self.app);
+        }
+        self.sync_docks();
+    }
+
+    fn sync_docks(&mut self) {
+        let desired: Vec<u32> = match self.core.lock() {
+            Ok(core) => core.config.docks.iter().map(|d| d.id).collect(),
+            Err(_) => return,
+        };
+        // Destroy docks that were removed from config.
+        let mut i = 0;
+        while i < self.docks.len() {
+            if desired.contains(&self.docks[i].dock_id) {
+                i += 1;
+            } else {
+                let mut ui = self.docks.remove(i);
+                if !ui.exited {
+                    ui.exited = true;
+                    ui.shutdown();
+                }
+            }
+        }
+        // Create missing docks.
+        let mut created: Vec<u32> = Vec::new();
+        for id in &desired {
+            if self.docks.iter().any(|ui| ui.dock_id == *id) {
+                continue;
+            }
+            match DockUi::create(self.app.clone(), self.core.clone(), *id) {
+                Ok(mut ui) => {
+                    let ptr = &mut *ui as *mut DockUi;
+                    unsafe {
+                        SetWindowLongPtrW(ui.hwnd, GWLP_USERDATA, ptr as isize);
+                    }
+                    self.docks.push(ui);
+                    created.push(*id);
+                }
+                Err(e) => eprintln!("Failed to create dock window {id}: {e}"),
+            }
+        }
+        // Refresh existing docks; newly created ones were initialized on creation.
+        for ui in self.docks.iter_mut() {
+            if created.contains(&ui.dock_id) {
+                continue;
+            }
+            ui.refresh_from_core(false);
+        }
+        self.publish_hwnds();
+    }
+
+    fn shutdown(&mut self) {
+        for mut ui in self.docks.drain(..) {
+            if !ui.exited {
+                ui.exited = true;
+                ui.shutdown();
+            }
+        }
+        if let Ok(mut list) = DOCK_HWNDS.lock() {
+            list.clear();
+        }
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Creates the coordinator window and one dock window per configured dock.
+pub fn create_dock_host(app: AppHandle, core: Arc<Mutex<AppCore>>) -> Result<isize, String> {
+    let host = DockHost::create(app, core)?;
+    let hwnd = host.hwnd_raw();
+    HOST_PTR.store(Box::into_raw(host) as isize, Ordering::SeqCst);
+    Ok(hwnd)
+}
+
+/// Shuts all dock windows down if they are currently alive (used on app exit).
 pub fn shutdown_dock_if_running() {
-    let ptr = DOCK_PTR.load(Ordering::SeqCst) as *mut DockUi;
+    let ptr = HOST_PTR.swap(0, Ordering::SeqCst) as *mut DockHost;
     if ptr.is_null() {
         return;
     }
     unsafe {
-        let ui = &mut *ptr;
-        if !ui.exited {
-            ui.exited = true;
-            ui.shutdown();
+        let host = &mut *ptr;
+        if !host.exited {
+            host.exited = true;
+            host.shutdown();
+        }
+    }
+}
+
+/// Asks the coordinator to exit the application (posted from a dock window so
+/// the host can tear down every dock safely after the current message returns).
+fn post_host_exit() {
+    let ptr = HOST_PTR.load(Ordering::SeqCst) as *const DockHost;
+    if ptr.is_null() {
+        return;
+    }
+    let hwnd = unsafe { (*ptr).hwnd };
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_EXIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Refreshes the other live dock windows from the shared in-memory core.
+pub fn post_local_refresh_except(except_hwnd: Option<isize>) {
+    let list = DOCK_HWNDS.lock().map(|l| l.clone()).unwrap_or_default();
+    for hwnd in list {
+        if Some(hwnd) == except_hwnd {
+            continue;
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut core::ffi::c_void)),
+                WM_APP_REFRESH_LOCAL,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = HOST_PTR.load(Ordering::SeqCst) as *mut DockHost;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let host = &mut *ptr;
+        match msg {
+            WM_APP_REFRESH => {
+                let _ = (wparam, lparam);
+                host.reload_and_sync();
+                LRESULT(0)
+            }
+            WM_APP_WAKE => {
+                host.broadcast(WM_APP_WAKE, 0, 0);
+                LRESULT(0)
+            }
+            WM_APP_SETTINGS_CLOSED => {
+                host.broadcast(WM_APP_WAKE, 0, 0);
+                LRESULT(0)
+            }
+            WM_APP_EXIT => {
+                let app = host.app.clone();
+                crate::request_app_exit(&app, false);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
 
 unsafe extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        let ptr = DOCK_PTR.load(Ordering::SeqCst) as *mut DockUi;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockUi;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -253,6 +460,7 @@ struct Timers {
 }
 
 pub struct DockUi {
+    pub(crate) dock_id: u32,
     hwnd: HWND,
     hwnd_isize: isize,
     core: Arc<Mutex<AppCore>>,
@@ -303,8 +511,8 @@ pub struct DockUi {
 }
 
 impl DockUi {
-    /// Creates the dock window, loads state and paints the first frame.
-    pub fn create(app: AppHandle, core: Arc<Mutex<AppCore>>) -> Result<Box<DockUi>, String> {
+    /// Creates the dock window for `dock_id`, loads state and paints the first frame.
+    pub fn create(app: AppHandle, core: Arc<Mutex<AppCore>>, dock_id: u32) -> Result<Box<DockUi>, String> {
         unsafe {
             register_window_class(DOCK_CLASS, Some(dock_wndproc));
             let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -335,22 +543,34 @@ impl DockUi {
             SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE, new_ex as isize);
             attach_to_desktop(hwnd);
             DragAcceptFiles(hwnd, true);
+            // Expose this window's dock id so the settings process can find the
+            // matching dock window (e.g. to seed dynamic positioning).
+            {
+                let prop_name = wide("CedroDockId");
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetPropW(
+                    hwnd,
+                    windows::core::PCWSTR(prop_name.as_ptr()),
+                    Some(windows::Win32::Foundation::HANDLE(dock_id as usize as *mut core::ffi::c_void)),
+                );
+            }
 
             let preview = PreviewPopup::new(hwnd_isize).ok_or("failed to create preview popup")?;
             let tooltip = TooltipWindow::new();
 
-            let now = Instant::now();
-            let snapshot = take_snapshot(&core);
+            let scale = dpi_scale(hwnd);
+            let snapshot = take_snapshot(&core, dock_id);
+            let layout = compute_layout(&snapshot, &[], 0, scale);
             let mut ui = Box::new(DockUi {
+                dock_id,
                 hwnd,
                 hwnd_isize,
                 core: core.clone(),
                 app,
-                scale: dpi_scale(hwnd),
+                scale,
                 snapshot,
                 pinned: Vec::new(),
                 running: Vec::new(),
-                layout: compute_layout(&take_snapshot(&core), &[], 0, dpi_scale(hwnd)),
+                layout,
                 hovered: None,
                 pressed: None,
                 mouse_in_window: false,
@@ -387,7 +607,6 @@ impl DockUi {
                 },
                 exited: false,
             });
-            let _ = now;
             ui.initialize();
             Ok(ui)
         }
@@ -409,13 +628,7 @@ impl DockUi {
 
     fn refresh_from_core(&mut self, initial: bool) {
         let old_bar_pos = self.bar_pos_px();
-        let old_scale = self.scale;
-        let old_language = self.snapshot.model.language;
-        self.snapshot = take_snapshot(&self.core);
-        if self.snapshot.model.language != old_language {
-            // Keep the tray menu labels in sync with the UI language.
-            crate::refresh_tray_menu(&self.app);
-        }
+        self.snapshot = take_snapshot(&self.core, self.dock_id);
         // In static mode the dock may target another monitor: use that
         // monitor's DPI so the layout matches before the window moves there
         // (a child desktop window does not reliably receive WM_DPICHANGED).
@@ -426,7 +639,6 @@ impl DockUi {
         } else {
             dpi_scale(self.hwnd)
         };
-        let _ = old_scale;
         let snapshot = self.snapshot.clone();
 
         // Rebuild pinned slots, preserving live running/scale state by identity.
@@ -1289,7 +1501,7 @@ impl DockUi {
                     DockItem::WindowsModule(module) => {
                         let _ = launcher::launch_windows_module(&module.module, &label);
                     }
-                    DockItem::Settings(_) => crate::settings::open_settings(&self.app, None),
+                    DockItem::Settings(_) => crate::settings::open_settings(&self.app, None, Some(self.dock_id)),
                     DockItem::Separator(_) => {}
                 }
             }
@@ -1692,7 +1904,8 @@ impl DockUi {
             MenuAction::AddSeparatorAfterPinned(i) => {
                 let model_index = self.pinned.get(i).map(|p| p.model_index);
                 if let Some(mi) = model_index {
-                    self.mutate_core(|core| core.insert_item(mi + 1, DockItem::Separator(Default::default())));
+                    let dock_id = self.dock_id;
+                    self.mutate_core(|core| core.insert_item(dock_id, mi + 1, DockItem::Separator(Default::default())));
                 }
             }
             MenuAction::CloseAllPinned(i) => {
@@ -1706,15 +1919,17 @@ impl DockUi {
             }
             MenuAction::RemovePinned(i) => {
                 if let Some(mi) = self.pinned.get(i).map(|p| p.model_index) {
+                    let dock_id = self.dock_id;
                     self.mutate_core(|core| {
-                        core.remove_item(mi);
+                        core.remove_item(dock_id, mi);
                     });
                 }
             }
             MenuAction::RemoveSeparatorPinned(i) => {
                 if let Some(mi) = self.pinned.get(i).map(|p| p.model_index) {
+                    let dock_id = self.dock_id;
                     self.mutate_core(|core| {
-                        core.remove_item(mi);
+                        core.remove_item(dock_id, mi);
                     });
                 }
             }
@@ -1727,8 +1942,9 @@ impl DockUi {
             }
             MenuAction::PinRunning(i) => {
                 if let Some(app) = self.running.get(i).cloned() {
+                    let dock_id = self.dock_id;
                     self.mutate_core(|core| {
-                        core.add_item(DockItem::Program(ProgramItem::new(app.label.clone(), app.exe_path.clone())));
+                        core.add_item(dock_id, DockItem::Program(ProgramItem::new(app.label.clone(), app.exe_path.clone())));
                     });
                 }
             }
@@ -1744,11 +1960,12 @@ impl DockUi {
             MenuAction::AddProgram => self.add_program_via_picker(),
             MenuAction::AddFolder => self.add_folder_via_picker(),
             MenuAction::AddSeparatorAt(index) => {
+                let dock_id = self.dock_id;
                 self.mutate_core(|core| {
                     if index == usize::MAX {
-                        core.add_item(DockItem::Separator(Default::default()));
+                        core.add_item(dock_id, DockItem::Separator(Default::default()));
                     } else {
-                        core.insert_item(index, DockItem::Separator(Default::default()));
+                        core.insert_item(dock_id, index, DockItem::Separator(Default::default()));
                     }
                 });
             }
@@ -1757,12 +1974,15 @@ impl DockUi {
                     core.set_active_theme(&id);
                 });
             }
-            MenuAction::ManageThemes => crate::settings::open_settings(&self.app, Some(crate::settings::PAGE_THEMES)),
+            MenuAction::ManageThemes => {
+                crate::settings::open_settings(&self.app, Some(crate::settings::PAGE_THEMES), Some(self.dock_id))
+            }
             MenuAction::ToggleLock => {
                 let locked = self.snapshot.model.icons_locked;
-                self.mutate_core(|core| core.set_icons_locked(!locked));
+                let dock_id = self.dock_id;
+                self.mutate_core(|core| core.set_icons_locked(dock_id, !locked));
             }
-            MenuAction::OpenSettings => crate::settings::open_settings(&self.app, None),
+            MenuAction::OpenSettings => crate::settings::open_settings(&self.app, None, Some(self.dock_id)),
             MenuAction::Exit => {
                 self.request_exit();
             }
@@ -1776,6 +1996,8 @@ impl DockUi {
         }
         self.refresh_from_core(false);
         crate::settings::notify_state_changed(&self.app, &self.core);
+        // Theme updates are shared; keep the other dock windows in sync.
+        post_local_refresh_except(Some(self.hwnd_isize));
     }
 
     fn rename_pinned(&mut self, visual_index: usize) {
@@ -1797,8 +2019,11 @@ impl DockUi {
             let trimmed = new_label.trim().to_string();
             if !trimmed.is_empty() {
                 let model_index = self.pinned[visual_index].model_index;
+                let dock_id = self.dock_id;
                 self.mutate_core(|core| {
-                    if let Some(item) = core.model.items.get_mut(model_index) {
+                    if let Some(dock) = core.dock_mut(dock_id)
+                        && let Some(item) = dock.items.get_mut(model_index)
+                    {
                         item.set_label(&trimmed);
                     }
                     core.save_item_changes();
@@ -1827,8 +2052,11 @@ impl DockUi {
             }
             if let Some(folder) = dialog.pick_folder() {
                 let new_path = folder.to_string_lossy().to_string();
+                let dock_id = self.dock_id;
                 self.mutate_core(|core| {
-                    if let Some(item) = core.model.items.get_mut(model_index) {
+                    if let Some(dock) = core.dock_mut(dock_id)
+                        && let Some(item) = dock.items.get_mut(model_index)
+                    {
                         item.set_path(&new_path);
                     }
                     core.save_item_changes();
@@ -1842,8 +2070,11 @@ impl DockUi {
             if let Some(file) = dialog.pick_file() {
                 let new_path = file.to_string_lossy().to_string();
                 let sel = crate::program_resolver::resolve(&new_path);
+                let dock_id = self.dock_id;
                 self.mutate_core(|core| {
-                    if let Some(DockItem::Program(prog)) = core.model.items.get_mut(model_index) {
+                    if let Some(dock) = core.dock_mut(dock_id)
+                        && let Some(DockItem::Program(prog)) = dock.items.get_mut(model_index)
+                    {
                         prog.path = sel.executable_path.clone();
                         prog.arguments.clear();
                         prog.working_directory = None;
@@ -1862,7 +2093,8 @@ impl DockUi {
             let sel = crate::program_resolver::resolve(&path);
             let exe = sel.executable_path.clone();
             let label = sel.label.clone();
-            self.mutate_core(|core| core.add_item(DockItem::Program(ProgramItem::new(label, exe))));
+            let dock_id = self.dock_id;
+            self.mutate_core(|core| core.add_item(dock_id, DockItem::Program(ProgramItem::new(label, exe))));
         }
     }
 
@@ -1870,7 +2102,8 @@ impl DockUi {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             let path = folder.to_string_lossy().to_string();
             let label = folder_label(&path);
-            self.mutate_core(|core| core.add_item(DockItem::Folder(FolderItem::new(label, path))));
+            let dock_id = self.dock_id;
+            self.mutate_core(|core| core.add_item(dock_id, DockItem::Folder(FolderItem::new(label, path))));
         }
     }
 
@@ -1879,8 +2112,8 @@ impl DockUi {
             return;
         }
         self.exited = true;
-        self.shutdown();
-        crate::request_app_exit(&self.app, true);
+        // Let the coordinator shut every dock down after this message returns.
+        post_host_exit();
     }
 
     pub fn shutdown(&mut self) {
@@ -1893,6 +2126,8 @@ impl DockUi {
             self.timers.discreet = false;
         }
         unsafe {
+            // Do not route synchronous destroy messages back into this &mut DockUi.
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -1957,13 +2192,14 @@ impl DockUi {
             return;
         }
         let added = new_items.len();
+        let dock_id = self.dock_id;
         self.mutate_core(|core| {
             let mut at = index;
             for item in new_items {
                 if at == usize::MAX {
-                    core.add_item(item);
+                    core.add_item(dock_id, item);
                 } else {
-                    core.insert_item(at, item);
+                    core.insert_item(dock_id, at, item);
                     at += 1;
                 }
             }
@@ -2114,12 +2350,18 @@ impl DockUi {
         unsafe {
             match msg {
                 WM_APP_REFRESH => {
-                    // Posted by the settings process (or a helper) after it changed
-                    // config.json: reload the shared core from disk, then rebuild.
+                    // Posted after another process changed config.json: reload the
+                    // shared core from disk, then rebuild.
                     {
                         let mut core = self.core.lock().unwrap();
                         core.reload_from_disk();
                     }
+                    self.refresh_from_core(false);
+                    LRESULT(0)
+                }
+                WM_APP_REFRESH_LOCAL => {
+                    // Another dock mutated shared state (e.g. the active theme) in
+                    // the shared in-memory core: rebuild from it without disk I/O.
                     self.refresh_from_core(false);
                     LRESULT(0)
                 }
@@ -2480,9 +2722,10 @@ impl DockUi {
             let bar_y = (self.win_y + self.layout.headroom_px) as f64;
             let changed = (self.snapshot.model.dock_position_x - bar_x).abs() > 0.01 || (self.snapshot.model.dock_position_y - bar_y).abs() > 0.01;
             if changed {
+                let dock_id = self.dock_id;
                 let mut core = self.core.lock().unwrap();
-                core.set_dock_position(bar_x, bar_y);
-                let model = core.model.clone();
+                core.set_dock_position(dock_id, bar_x, bar_y);
+                let model = core.dock(dock_id).cloned().unwrap_or_default();
                 drop(core);
                 self.snapshot.model = model;
             }
@@ -2536,7 +2779,8 @@ impl DockUi {
                 } else {
                     insert_after_removal
                 };
-                self.mutate_core(|core| core.move_item_gap(from_model, gap));
+                let dock_id = self.dock_id;
+                self.mutate_core(|core| core.move_item_gap(dock_id, from_model, gap));
             } else {
                 self.update_item_targets();
                 self.render_now();
@@ -2593,9 +2837,10 @@ impl DockUi {
         let bar_y = (r.top + self.layout.headroom_px) as f64;
         let changed = (self.snapshot.model.dock_position_x - bar_x).abs() > 0.01 || (self.snapshot.model.dock_position_y - bar_y).abs() > 0.01;
         if changed {
+            let dock_id = self.dock_id;
             let mut core = self.core.lock().unwrap();
-            core.set_dock_position(bar_x, bar_y);
-            let model = core.model.clone();
+            core.set_dock_position(dock_id, bar_x, bar_y);
+            let model = core.dock(dock_id).cloned().unwrap_or_default();
             drop(core);
             self.snapshot.model = model;
         }
@@ -2664,12 +2909,15 @@ pub fn debug_log(msg: &str) {
     }
 }
 
-fn take_snapshot(core: &Arc<Mutex<AppCore>>) -> DockSnapshot {
+fn take_snapshot(core: &Arc<Mutex<AppCore>>, dock_id: u32) -> DockSnapshot {
     let core = core.lock().unwrap();
+    let model = core.dock_or_first(Some(dock_id)).cloned().unwrap_or_default();
+    let theme = core.active_theme();
+    let surface = crate::theme_render::build_surface(&theme, &model);
     DockSnapshot {
-        model: core.model.clone(),
-        theme: core.active_theme(),
-        surface: core.surface(),
+        model,
+        theme,
+        surface,
         style: core.item_style(),
         popup: core.popup_theme(),
         loc: core.loc.clone(),

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod config;
 pub mod core;
 pub mod discreet;
@@ -17,7 +19,7 @@ pub mod window_title;
 use crate::core::AppCore;
 use crate::dock::messages::{WM_APP_REFRESH, WM_APP_WAKE};
 use crate::win32::system::{self as winsystem, SingleInstanceGuard};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -83,7 +85,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open_settings" => settings::open_settings(app, None),
+            "open_settings" => settings::open_settings(app, None, None),
             "exit" => request_app_exit(app, false),
             _ => {}
         })
@@ -94,7 +96,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                settings::open_settings(tray.app_handle(), None);
+                settings::open_settings(tray.app_handle(), None, None);
             }
         })
         .build(app)?;
@@ -127,6 +129,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             settings::settings_get_state,
             settings::settings_wake,
+            settings::settings_select_dock,
+            settings::settings_add_dock,
+            settings::settings_remove_dock,
             settings::settings_update,
             settings::settings_add_program,
             settings::settings_add_folder,
@@ -155,13 +160,11 @@ pub fn run() {
             app.manage(settings::AppState {
                 core: core.clone(),
                 dock_hwnd: AtomicIsize::new(0),
+                selected_dock_id: AtomicU32::new(0),
             });
-            let dock_ui = dock::DockUi::create(app.handle().clone(), core.clone())?;
-            let hwnd = dock_ui.hwnd_raw();
-            let ptr = Box::into_raw(dock_ui);
-            dock::set_dock_ptr(ptr);
+            let host_hwnd = dock::create_dock_host(app.handle().clone(), core.clone())?;
             let state = app.state::<settings::AppState>();
-            state.dock_hwnd.store(hwnd, Ordering::SeqCst);
+            state.dock_hwnd.store(host_hwnd, Ordering::SeqCst);
             if let Err(e) = build_tray(app.handle()) {
                 eprintln!("Failed to build tray icon: {e}");
             }
@@ -188,11 +191,12 @@ pub fn run() {
     });
 }
 
-/// Runs the settings window process (`CedroModernDock.exe --settings <page> <dock_hwnd>`).
+/// Runs the settings window process
+/// (`CedroModernDock.exe --settings <page> <dock_hwnd> <dock_id>`).
 ///
 /// This process is spawned on demand by the dock and exits when the settings
 /// window closes, so WebView2 memory is fully reclaimed afterwards.
-pub fn run_settings(page: Option<usize>, dock_hwnd: isize) {
+pub fn run_settings(page: Option<usize>, dock_hwnd: isize, dock_id: Option<u32>) {
     install_crash_logger();
     // Match the dock's DPI awareness so monitor enumeration and geometry are
     // in physical pixels like the dock window.
@@ -205,6 +209,9 @@ pub fn run_settings(page: Option<usize>, dock_hwnd: isize) {
         .invoke_handler(tauri::generate_handler![
             settings::settings_get_state,
             settings::settings_wake,
+            settings::settings_select_dock,
+            settings::settings_add_dock,
+            settings::settings_remove_dock,
             settings::settings_update,
             settings::settings_add_program,
             settings::settings_add_folder,
@@ -225,9 +232,17 @@ pub fn run_settings(page: Option<usize>, dock_hwnd: isize) {
         ])
         .setup(move |app| {
             let core = Arc::new(Mutex::new(AppCore::load_default()));
+            let initial_dock = {
+                let core_guard = core.lock().unwrap();
+                match dock_id {
+                    Some(id) if core_guard.dock(id).is_some() => id,
+                    _ => core_guard.default_dock_id(),
+                }
+            };
             app.manage(settings::AppState {
                 core,
                 dock_hwnd: AtomicIsize::new(dock_hwnd),
+                selected_dock_id: AtomicU32::new(initial_dock),
             });
             settings::create_settings_window(app.handle(), page);
             Ok(())

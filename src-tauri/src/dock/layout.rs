@@ -316,7 +316,7 @@ mod tests {
     use super::*;
     use crate::config::ConfigRepository;
     use crate::core::AppCore;
-    use crate::model::{DockItem, ProgramItem, SettingsItem};
+    use crate::model::{DockItem, ProgramItem, SettingsItem, SupportedLanguage};
     use crate::theme::{FileSystemThemeRepository, ThemeService};
     use crate::localization::Localizer;
     use std::path::PathBuf;
@@ -324,12 +324,12 @@ mod tests {
     fn snapshot(model: DockModel) -> DockSnapshot {
         let dir: PathBuf = std::env::temp_dir().join(format!("CedroRustLayoutTest_{}", std::process::id()));
         let themes = ThemeService::new(FileSystemThemeRepository::new(dir.join("Themes")));
-        let theme = themes.active_theme(&model.theme_id);
+        let theme = themes.active_theme("cedro");
         let surface = crate::theme_render::build_surface(&theme, &model);
         let style = crate::theme_render::build_item_style(&theme);
         let popup = crate::theme_render::build_popup_theme(&theme);
         DockSnapshot {
-            loc: Localizer::new(model.language),
+            loc: Localizer::new(SupportedLanguage::EnUs),
             model,
             theme,
             surface,
@@ -449,14 +449,16 @@ mod tests {
         let dir = dir_of("core");
         let _ = std::fs::remove_dir_all(&dir);
         let mut core = AppCore::with_paths(dir.join("config.json"), dir.join("Themes"), dir.join("iconsCache"));
-        core.add_item(DockItem::Program(ProgramItem::new("A", "a.exe")));
+        let dock_id = core.default_dock_id();
+        core.add_item(dock_id, DockItem::Program(ProgramItem::new("A", "a.exe")));
+        let model = core.dock(dock_id).cloned().unwrap();
         let snap = DockSnapshot {
-            model: core.model.clone(),
             theme: core.active_theme(),
-            surface: core.surface(),
+            surface: core.surface_for(&model),
             style: core.item_style(),
             popup: core.popup_theme(),
             loc: core.loc.clone(),
+            model,
         };
         let l = compute_layout(&snap, &snap.model.items, 0, 1.0);
         assert_eq!(l.items.len(), 2);

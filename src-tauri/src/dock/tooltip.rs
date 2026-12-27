@@ -8,7 +8,7 @@ use crate::win32::layered::{create_popup_window, register_window_class, LayeredC
 use crate::win32::util::hwnd_raw;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DefWindowProcW, DestroyWindow, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     SW_HIDE, SW_SHOWNOACTIVATE,
 };
 use tiny_skia::Pixmap;
@@ -23,6 +23,14 @@ pub struct TooltipWindow {
     hwnd: HWND,
     canvas: LayeredCanvas,
     pub visible: bool,
+}
+
+impl Drop for TooltipWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
 }
 
 impl TooltipWindow {

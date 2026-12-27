@@ -571,6 +571,8 @@ fn default_positioning_mode() -> PositioningMode {
     PositioningMode::Static
 }
 
+/// A single dock's configuration: its items, appearance, positioning and
+/// dock-specific behavior. Shared settings (language, theme) live in `AppModel`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockModel {
@@ -609,7 +611,6 @@ pub struct DockModel {
     /// `\\.\DISPLAY1`). Missing or empty means the primary monitor.
     #[serde(rename = "staticMonitor", default, skip_serializing_if = "Option::is_none")]
     pub static_monitor: Option<String>,
-    pub language: SupportedLanguage,
     #[serde(rename = "showUnpinnedRunningApps")]
     pub show_unpinned_running_apps: bool,
     #[serde(rename = "verticalDock")]
@@ -621,9 +622,6 @@ pub struct DockModel {
     /// When false, pinned icons can be reordered by drag and drop on the dock.
     #[serde(rename = "iconsLocked")]
     pub icons_locked: bool,
-    /// Id of the active theme (built-in or installed in the themes folder).
-    #[serde(rename = "themeId")]
-    pub theme_id: String,
     /// When true, the built-in Settings dock item is kept in the config but
     /// omitted from the dock (Settings remains reachable from the tray icon).
     #[serde(rename = "hideSettingsItem")]
@@ -635,6 +633,8 @@ pub struct DockModel {
     pub discreet_mode_delay: i32,
     #[serde(rename = "discreetModeOpacity")]
     pub discreet_mode_opacity: i32,
+    /// Stable identifier matching this dock's window and settings selection.
+    pub id: u32,
 }
 
 impl Default for DockModel {
@@ -657,17 +657,16 @@ impl Default for DockModel {
             right_spacing: default_spacing_px(),
             bottom_spacing: default_spacing_px(),
             static_monitor: None,
-            language: default_language(),
             show_unpinned_running_apps: default_true(),
             vertical_dock: false,
             tint_icons: false,
             tint_color_rgb: default_tint_color(),
             icons_locked: true,
-            theme_id: default_theme_id(),
             hide_settings_item: false,
             discreet_mode: false,
             discreet_mode_delay: default_discreet_delay(),
             discreet_mode_opacity: default_discreet_opacity(),
+            id: 1,
         }
     }
 }
@@ -726,9 +725,154 @@ impl DockModel {
     }
 }
 
+// ---------------------------------------------------------------------------
+// AppModel (root configuration)
+// ---------------------------------------------------------------------------
+
+/// Root persisted configuration: shared settings (`language`, `themeId`) and
+/// every configured dock (`docks`). Backward compatible with the original
+/// single-dock flat config format (a file without `docks` loads as one dock)
+/// and writes the first dock's fields at the top level as well, so the
+/// original single-dock app can still read the file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppModel {
+    pub language: SupportedLanguage,
+    pub theme_id: String,
+    pub docks: Vec<DockModel>,
+}
+
+impl Default for AppModel {
+    fn default() -> Self {
+        let mut dock = DockModel::default();
+        dock.load_default_items();
+        AppModel {
+            language: default_language(),
+            theme_id: default_theme_id(),
+            docks: vec![dock],
+        }
+    }
+}
+
+impl AppModel {
+    /// Ensures there is at least one dock, every dock has a unique nonzero id,
+    /// and shared defaults are present.
+    pub fn normalize(&mut self) {
+        if self.theme_id.trim().is_empty() {
+            self.theme_id = default_theme_id();
+        }
+        if self.docks.is_empty() {
+            let mut dock = DockModel::default();
+            dock.load_default_items();
+            self.docks.push(dock);
+        }
+        let mut used: Vec<u32> = self.docks.iter().map(|d| d.id).filter(|id| *id != 0).collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut next = used.last().copied().unwrap_or(0) + 1;
+        let mut seen: Vec<u32> = Vec::new();
+        for dock in &mut self.docks {
+            if dock.id == 0 || seen.contains(&dock.id) {
+                dock.id = next;
+                next += 1;
+            }
+            seen.push(dock.id);
+        }
+    }
+
+    pub fn next_dock_id(&self) -> u32 {
+        self.docks.iter().map(|d| d.id).max().unwrap_or(0).saturating_add(1).max(1)
+    }
+
+    pub fn dock(&self, id: u32) -> Option<&DockModel> {
+        self.docks.iter().find(|d| d.id == id)
+    }
+
+    pub fn dock_or_first(&self, id: Option<u32>) -> Option<&DockModel> {
+        id.and_then(|id| self.dock(id)).or_else(|| self.docks.first())
+    }
+
+    pub fn dock_mut(&mut self, id: u32) -> Option<&mut DockModel> {
+        self.docks.iter_mut().find(|d| d.id == id)
+    }
+}
+
+impl Serialize for AppModel {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            #[serde(flatten)]
+            first: &'a DockModel,
+            language: SupportedLanguage,
+            #[serde(rename = "themeId")]
+            theme_id: &'a str,
+            docks: &'a [DockModel],
+        }
+        let fallback = DockModel::default();
+        let first = self.docks.first().unwrap_or(&fallback);
+        Out {
+            first,
+            language: self.language,
+            theme_id: &self.theme_id,
+            docks: &self.docks,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AppModel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let map = value
+            .as_object()
+            .ok_or_else(|| de::Error::custom("expected a JSON object"))?;
+        if matches!(map.get("docks"), Some(serde_json::Value::Array(_))) {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct MultiFile {
+                language: Option<SupportedLanguage>,
+                #[serde(rename = "themeId")]
+                theme_id: Option<String>,
+                docks: Vec<DockModel>,
+            }
+            let multi: MultiFile = serde_json::from_value(value).map_err(de::Error::custom)?;
+            let mut app = AppModel {
+                language: multi.language.unwrap_or_else(default_language),
+                theme_id: multi.theme_id.unwrap_or_else(default_theme_id),
+                docks: multi.docks,
+            };
+            app.normalize();
+            Ok(app)
+        } else {
+            // Legacy flat single-dock config.
+            let dock: DockModel = serde_json::from_value(value.clone()).map_err(de::Error::custom)?;
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct LegacyGlobals {
+                language: Option<SupportedLanguage>,
+                #[serde(rename = "themeId")]
+                theme_id: Option<String>,
+            }
+            let globals: LegacyGlobals = serde_json::from_value(value).map_err(de::Error::custom)?;
+            let mut app = AppModel {
+                language: globals.language.unwrap_or_else(default_language),
+                theme_id: globals.theme_id.unwrap_or_else(default_theme_id),
+                docks: vec![dock],
+            };
+            app.normalize();
+            Ok(app)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl DockModel {
+        fn icon_size(&self) -> i32 {
+            self.icons_size
+        }
+    }
 
     #[test]
     fn serializes_tag_first_and_skips_null_launch_details() {
@@ -742,11 +886,11 @@ mod tests {
         assert!(json.contains(r#""dockColorRGB":"0, 0, 0, ""#));
         assert!(json.contains(r#""positioningMode":0"#));
         assert!(json.contains(r#""horizontalAnchor":1"#));
-        assert!(json.contains(r#""language":0"#));
-        assert!(json.contains(r#""themeId":"cedro""#));
         assert!(json.contains(r#""autoHide":false"#));
         assert!(json.contains(r#""hideSettingsItem":false"#));
         assert!(!json.contains("staticMonitor"));
+        assert!(!json.contains("language"));
+        assert!(!json.contains("themeId"));
     }
 
     #[test]
@@ -781,26 +925,21 @@ mod tests {
         assert_eq!(model.icon_size(), 24);
         assert_eq!(model.dock_padding, 10);
         assert!(model.icons_locked);
-        assert_eq!(model.theme_id, "cedro");
-        assert_eq!(model.language, SupportedLanguage::EnUs);
-    }
-
-    impl DockModel {
-        fn icon_size(&self) -> i32 {
-            self.icons_size
-        }
+        assert_eq!(model.id, 1);
     }
 
     #[test]
     fn accepts_enum_names_from_java_configs() {
-        let model: DockModel = serde_json::from_str(
-            r#"{"positioningMode":"DYNAMIC","verticalAnchor":"DOWN","horizontalAnchor":"RIGHT","language":"PT_BR"}"#,
+        let app: AppModel = serde_json::from_str(
+            r#"{"positioningMode":"DYNAMIC","verticalAnchor":"DOWN","horizontalAnchor":"RIGHT","language":"PT_BR","themeId":"givre"}"#,
         )
         .unwrap();
+        let model = app.dock(1).unwrap();
         assert_eq!(model.positioning_mode, PositioningMode::Dynamic);
         assert_eq!(model.vertical_anchor, VerticalAnchor::Down);
         assert_eq!(model.horizontal_anchor, HorizontalAnchor::Right);
-        assert_eq!(model.language, SupportedLanguage::PtBr);
+        assert_eq!(app.language, SupportedLanguage::PtBr);
+        assert_eq!(app.theme_id, "givre");
     }
 
     #[test]
@@ -837,5 +976,62 @@ mod tests {
             serde_json::from_str(r#"{"foo":123,"items":[{"@type":"separatorItem","bar":true}]}"#)
                 .unwrap();
         assert_eq!(model.items, vec![DockItem::Separator(SeparatorItem::default())]);
+    }
+
+    #[test]
+    fn legacy_flat_config_loads_as_single_dock() {
+        let app: AppModel = serde_json::from_str(
+            r#"{"items":[{"@type":"programItem","label":"A","path":"a.exe"}],"iconsSize":32,"positioningMode":"DYNAMIC","language":"PT_BR","themeId":"givre"}"#,
+        )
+        .unwrap();
+        assert_eq!(app.language, SupportedLanguage::PtBr);
+        assert_eq!(app.theme_id, "givre");
+        assert_eq!(app.docks.len(), 1);
+        let d = &app.docks[0];
+        assert_eq!(d.id, 1);
+        assert_eq!(d.icons_size, 32);
+        assert_eq!(d.positioning_mode, PositioningMode::Dynamic);
+        assert_eq!(d.items.len(), 1);
+    }
+
+    #[test]
+    fn app_model_round_trips_multiple_docks_and_shared_settings() {
+        let mut app = AppModel::default();
+        let mut second = DockModel::default();
+        second.id = 2;
+        second.icons_size = 40;
+        second.dock_padding = 4;
+        second.vertical_dock = true;
+        second.positioning_mode = PositioningMode::Dynamic;
+        second.set_dock_position(100.0, 200.0);
+        second.add_item(DockItem::Folder(FolderItem::new("Docs", r"C:\Docs")));
+        app.docks[0].icons_size = 20;
+        app.docks.push(second);
+        app.language = SupportedLanguage::DeDe;
+        app.theme_id = "givre".into();
+
+        let json = serde_json::to_string(&app).unwrap();
+        assert!(json.contains(r#""language":12"#));
+        assert!(json.contains(r#""themeId":"givre""#));
+        assert!(json.contains(r#""docks""#));
+        // Legacy top-level mirror of the first dock is preserved for the original app.
+        assert!(json.contains(r#""iconsSize":20"#));
+
+        let loaded: AppModel = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, app);
+    }
+
+    #[test]
+    fn app_model_normalizes_ids_and_ensures_a_dock() {
+        let app: AppModel = serde_json::from_str(r#"{"docks":[{"items":[]},{"items":[]}]}"#).unwrap();
+        assert_eq!(app.docks.len(), 2);
+        assert!(app.docks[0].id != 0 && app.docks[1].id != 0);
+        assert_ne!(app.docks[0].id, app.docks[1].id);
+
+        let mut empty = AppModel { language: default_language(), theme_id: String::new(), docks: Vec::new() };
+        empty.normalize();
+        assert_eq!(empty.docks.len(), 1);
+        assert!(empty.docks[0].items.iter().any(|i| i.is_settings()));
+        assert_eq!(empty.theme_id, "cedro");
     }
 }
